@@ -652,7 +652,6 @@ local function resolveAppContext(): any
 end
 
 -- Posisi Pemain Sub-Tile Akurat (Langsung dari Game Context)
-local TileSize: number = 64
 local function PnB_getPX(): number?
     local app = resolveAppContext()
     if app and type(app.px) == "number" then
@@ -802,6 +801,19 @@ local function refreshBackpackReference(force: boolean?): any
         if ok and type(objs) == "table" then
             for _, v in ipairs(objs) do
                 if type(v) == "table" and type(rawget(v, "slots")) == "table" and type(rawget(v, "capacity")) == "number" and (rawget(v, "selected") ~= nil or v.select ~= nil) then
+                    backpack = v
+                    return backpack
+                end
+            end
+        end
+    end
+
+    -- Source 7 (relaxed): getgc(true) tabel slots & capacity tanpa syarat selected/select
+    if getgc and not backpack then
+        local ok, objs = pcall(getgc, true)
+        if ok and type(objs) == "table" then
+            for _, v in ipairs(objs) do
+                if type(v) == "table" and type(rawget(v, "slots")) == "table" and type(rawget(v, "capacity")) == "number" then
                     backpack = v
                     return backpack
                 end
@@ -1357,7 +1369,7 @@ end
 -- ⚡ Ekstraksi fungsi engine langsung secara dinamis (Anti-Shift / Self-Healing)
 local updateDropsFn: any
 local dropsTable: any
-TileSize = 64
+local TileSize: number = 64
 local Frame: any
 local gemAnims: any
 local flyToBackpack: any
@@ -2224,6 +2236,7 @@ local function sendChat(text: string)
 end
 
 local pickerModal: any = nil
+local lastBagHeal = 0
 local searchBox: any = nil
 local populateBlockPicker: any = nil
 updatePickButton = nil
@@ -4337,7 +4350,7 @@ do
         local scroll = mk("ScrollingFrame", pickerModal, {Size = UDim2.new(1, -16, 1, -66), Position = UDim2.fromOffset(8, 62), ScrollBarThickness = 3, ScrollBarImageColor3 = T.accent, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new()})
         vlist(scroll, 4)
     
-        populateBlockPicker = function(query: string?)
+        populateBlockPicker = function(query: string?, forceHeal: boolean?)
             elevate()
             if not ItemDB then ensureItemDB() end
             if not ItemIcon then ensureItemIcon() end
@@ -4350,6 +4363,25 @@ do
             local cleanQuery = string.lower(q):gsub("%s+", "")
     
             local bp = refreshBackpackReference()
+            -- 🩹 Self-heal: inventory kosong / tidak terbaca -> reset cache lalu pindai ulang
+            do
+                local function nSlots(t: any): number
+                    local n = 0
+                    if type(t) == "table" then
+                        for _, sl in pairs(t) do
+                            if type(sl) == "table" then n += 1 end
+                        end
+                    end
+                    return n
+                end
+                local isEmpty = (not bp) or nSlots(bp.slots) == 0
+                if isEmpty and (forceHeal == true or os.clock() - lastBagHeal > 10) then
+                    lastBagHeal = os.clock()
+                    App = nil
+                    backpack = nil
+                    bp = refreshBackpackReference(true)
+                end
+            end
             local app = resolveAppContext()
             local bagStock, bagSlots, seenIds = {}, {}, {}
             local slotsArray = nil
@@ -4480,6 +4512,19 @@ do
                 return
             end
     
+            if #candidateList == 0 and cleanQuery == "" then
+                local nS = 0
+                if slotsArray then
+                    for _, sl in pairs(slotsArray) do
+                        if type(sl) == "table" then nS += 1 end
+                    end
+                end
+                mk("TextLabel", scroll, {
+                    Size = UDim2.new(1, 0, 0, 84),
+                    Text = string.format("⚠ Inventory belum terbaca / tidak ada block.\nWorld: %s  |  App: %s  |  Slot: %d\nTekan 🔄 untuk memindai ulang.", World and "ok" or "TIDAK", resolveAppContext() and "ok" or "TIDAK", nS),
+                    TextColor3 = T.sub, TextSize = 10, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center,
+                })
+            end
             for _, c in ipairs(candidateList) do
                 local id, itemName, count = c.id, c.name, c.count
                 local selIdx = blockSelIndex(id)
@@ -4517,7 +4562,7 @@ do
         refreshBtn.MouseButton1Click:Connect(function()
             elevate()
             refreshBackpackReference(true)
-            populateBlockPicker(searchBox and searchBox.Text or "")
+            populateBlockPicker(searchBox and searchBox.Text or "", true)
         end)
     
         -- Auto sync jika modal picker sedang terbuka
@@ -9071,6 +9116,8 @@ local function setTabVisual(m: any, active: boolean)
     m.tabName.TextColor3 = active and C.text or C.sub
 end
 
+Hub.initQueue = {}
+
 function Hub.open(id: string)
     local m = Hub.modules[id]
     if not m then return end
@@ -9083,19 +9130,23 @@ function Hub.open(id: string)
     if not m.loaded and not m.loading then
         m.loading = true
         m.loadLabel.Visible = true
-        task.spawn(function()
-            local ok, err = pcall(m.init, Hub, m.page)
-            m.loading = false
-            if ok then
-                m.loaded = true
-                m.loadLabel.Visible = false
-                if m.theme ~= false then Hub.theme(m.page) end
-            else
-                m.loadLabel.Text = "⚠ Gagal memuat modul " .. m.label .. ":\n" .. tostring(err)
-                m.loadLabel.TextColor3 = Color3.fromRGB(252, 165, 165)
-                warn("[GrowbloxHub] Gagal memuat " .. id .. ": " .. tostring(err))
-            end
-        end)
+        table.insert(Hub.initQueue, m) -- dijalankan oleh thread utama (lihat loop di akhir script)
+    end
+end
+
+-- init modul memakai thread utama script (konteks sama seperti script standalone,
+-- penting agar scan engine game & baca inventory berjalan sama persis)
+local function runInit(m: any)
+    local ok, err = pcall(m.init, Hub, m.page)
+    m.loading = false
+    if ok then
+        m.loaded = true
+        m.loadLabel.Visible = false
+        if m.theme ~= false then Hub.theme(m.page) end
+    else
+        m.loadLabel.Text = "⚠ Gagal memuat modul " .. m.label .. ":\n" .. tostring(err)
+        m.loadLabel.TextColor3 = Color3.fromRGB(252, 165, 165)
+        warn("[GrowbloxHub] Gagal memuat " .. m.id .. ": " .. tostring(err))
     end
 end
 
@@ -9214,3 +9265,13 @@ genv.GrowbloxHub_Cleanup = Hub.cleanup
 
 Hub.open(Hub.order[1])
 print("[GrowbloxHub] Siap. Tab: PnB • Plant • Harvest (modul dimuat saat tab dibuka).")
+
+-- thread utama tetap hidup: memproses antrean init modul (tab dibuka pertama kali)
+while gui.Parent do
+    local m = table.remove(Hub.initQueue, 1)
+    if m then
+        runInit(m)
+    else
+        task.wait(0.15)
+    end
+end
