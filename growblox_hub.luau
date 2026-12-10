@@ -2237,6 +2237,8 @@ end
 
 local pickerModal: any = nil
 local lastBagHeal = 0
+local lastCountScan = 0
+local cachedCountScan: {[number]: number} = {}
 local searchBox: any = nil
 local populateBlockPicker: any = nil
 updatePickButton = nil
@@ -4294,7 +4296,7 @@ do
                 if iconContainer:GetAttribute("RenderedId") ~= state.selectedBlockId or #iconContainer:GetChildren() == 0 then
                     iconContainer:ClearAllChildren()
                     iconContainer:SetAttribute("RenderedId", state.selectedBlockId)
-                    drawIcon(iconContainer, state.selectedBlockId, 26)
+                    task.spawn(drawIcon, iconContainer, state.selectedBlockId, 26)
                 end
             else
                 pickLabel.Text = "📦 Pilih Item (Block)"
@@ -4432,6 +4434,27 @@ do
                 end
             end
     
+            -- Fallback: struktur slots tidak terbaca -> pakai inv:count(id) untuk tiap id farmable di ItemDB
+            if #bagSlots == 0 and ItemDB and app and app.inv and type(app.inv.count) == "function" then
+                local nowT = os.clock()
+                if forceHeal == true or nowT - lastCountScan > 5 then
+                    lastCountScan = nowT
+                    cachedCountScan = {}
+                    for id, it in pairs(ItemDB) do
+                        if type(id) == "number" and type(it) == "table" and isPlaceableFarmableItem(id) then
+                            local okc, cnt = pcall(function() return app.inv:count(id) end)
+                            if okc and type(cnt) == "number" and cnt > 0 then
+                                cachedCountScan[id] = cnt
+                            end
+                        end
+                    end
+                end
+                for id, cnt in pairs(cachedCountScan) do
+                    bagStock[id] = cnt
+                    table.insert(bagSlots, id)
+                end
+            end
+
             local candidateList, addedIds = {}, {}
             local function addCandidate(id: number, inBagCount: number, fromDB: boolean)
                 if not id or addedIds[id] then return end
@@ -4526,13 +4549,14 @@ do
                 })
             end
             for _, c in ipairs(candidateList) do
+              pcall(function()
                 local id, itemName, count = c.id, c.name, c.count
                 local selIdx = blockSelIndex(id)
                 local sel = selIdx ~= nil
                 local itemBtn = mk("TextButton", scroll, {Name = "Item_" .. id, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = sel and Color3.fromRGB(30, 52, 98) or T.card, Text = ""}, 6)
                 if sel then stroke(itemBtn, T.blue) end
                 local iconF = mk("Frame", itemBtn, {Size = UDim2.fromOffset(26, 26), Position = UDim2.fromOffset(5, 4), BackgroundTransparency = 1, ZIndex = 3})
-                drawIcon(iconF, id, 24)
+                task.spawn(drawIcon, iconF, id, 24) -- async: ikon tidak boleh memblokir pembuatan baris
                 mk("TextLabel", itemBtn, {Name = "ItemNameLabel", Size = UDim2.new(1, -125, 1, 0), Position = UDim2.fromOffset(36, 0), Text = (sel and (string.format("%s%d ", id == state.selectedBlockId and "▶" or "✓", selIdx)) or "") .. itemName, TextColor3 = count > 0 and T.text or T.sub, Font = Enum.Font.GothamMedium, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd})
                 mk("TextLabel", itemBtn, {
                     Size = UDim2.fromOffset(28, 16), Position = UDim2.new(1, -78, 0.5, -8), Text = c.isBg and "BG" or "BLK",
@@ -4555,6 +4579,7 @@ do
                         task.defer(function() pcall(function() scroll.CanvasPosition = keepPos end) end)
                     end)
                 end)
+              end)
             end
         end
     
