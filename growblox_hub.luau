@@ -2294,9 +2294,28 @@ local function syncActiveIntoList()
     end
 end
 
+-- 🧩 Kebijakan tile otomatis berdasarkan jenis block yang di-break:
+--   Background  -> 6 tile tetap (termasuk "0,0" = baris 3 kolom 2 / Kaki)
+--   Solid block -> tile "0,0" tidak dinyalakan (tidak bisa menaruh solid di tile kaki sendiri)
+-- Hanya menyentuh layout default (5 tile lain masih menyala) supaya preset/atur manual tidak rusak.
+local TILE_DEFAULT5 = {"-1,-1", "0,-1", "1,-1", "-1,0", "1,0"}
+local function applyBlockTilePolicy()
+    if state.mode ~= "Custom (1-Blok)" or not state.selectedBlockId then return end
+    local t = state.customTiles
+    for _, k in ipairs(TILE_DEFAULT5) do
+        if not t[k] then return end
+    end
+    if not ItemDB and ensureItemDB then pcall(ensureItemDB) end
+    local meta = ItemDB and ItemDB[state.selectedBlockId]
+    local isBg = type(meta) == "table" and meta.background == true
+    if isBg then t["0,0"] = true else t["0,0"] = nil end
+    if state.matrixRefresh then pcall(state.matrixRefresh) end
+end
+
 local function setActiveBlock(id: number?, name: string?)
     state.selectedBlockId = id
     state.selectedBlockName = name
+    applyBlockTilePolicy()
     local matchSeed = id and findMatchingSeedId(id) or nil
     state.targetSeedId = matchSeed
     if genv.AutoBreakCustom then genv.AutoBreakCustom.TargetSeedID = matchSeed and tostring(matchSeed) or nil end
@@ -3206,6 +3225,7 @@ end
 
 local function startPnBWorker()
     Hub.beforeStart("PnB") -- hentikan modul lain yang sedang jalan
+    applyBlockTilePolicy()
     if state.pnbThread then
         task.cancel(state.pnbThread)
         state.pnbThread = nil
@@ -4328,6 +4348,7 @@ do
                         state.selectedBlockId = bId
                         local it = ItemDB and ItemDB[bId]
                         state.selectedBlockName = it and it.name or ("Item " .. bId)
+                        applyBlockTilePolicy()
                         local matchSeed = findMatchingSeedId(bId)
                         state.targetSeedId = matchSeed
                         if genv.AutoBreakCustom then genv.AutoBreakCustom.TargetSeedID = matchSeed and tostring(matchSeed) or nil end
@@ -4871,6 +4892,7 @@ do
                 end
             end
         end
+        state.matrixRefresh = refreshMatrixUI
         for _, key in ipairs({"-1,-2", "0,-2", "1,-2", "-1,-1", "0,-1", "1,-1", "-1,0", "0,0", "1,0"}) do
             local b = mk("TextButton", grid, {Name = "Tile_" .. key}, 6)
             b.MouseButton1Click:Connect(function()
@@ -4999,6 +5021,7 @@ genv.PnB_Actions = {
         if meta then
             state.selectedBlockId = id
             state.selectedBlockName = meta.name
+            applyBlockTilePolicy()
             if updatePickButton then updatePickButton() end
             return true
         end
