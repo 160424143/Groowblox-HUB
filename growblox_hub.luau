@@ -732,6 +732,7 @@ if okInv and invModule then
 end
 
 local backpack: any = nil
+local lastHeapScan = 0
 local function refreshBackpackReference(force: boolean?): any
     elevate()
     -- Instant Cache: jika backpack sudah ada dan valid, return seketika dalam 0.0001ms
@@ -795,28 +796,26 @@ local function refreshBackpackReference(force: boolean?): any
         if backpack and type(backpack.slots) == "table" then return backpack end
     end
 
-    -- Source 6: getgc(true) matching slots & capacity
-    if getgc then
-        local ok, objs = pcall(getgc, true)
-        if ok and type(objs) == "table" then
-            for _, v in ipairs(objs) do
-                if type(v) == "table" and type(rawget(v, "slots")) == "table" and type(rawget(v, "capacity")) == "number" and (rawget(v, "selected") ~= nil or v.select ~= nil) then
-                    backpack = v
-                    return backpack
-                end
-            end
-        end
-    end
-
-    -- Source 7 (relaxed): getgc(true) tabel slots & capacity tanpa syarat selected/select
-    if getgc and not backpack then
-        local ok, objs = pcall(getgc, true)
-        if ok and type(objs) == "table" then
+    -- Source 6/7: pindai seluruh heap getgc(true) = SANGAT berat (penyebab FPS turun kalau gagal terus).
+    -- Dibatasi: maks 1x per 30 detik (dipaksa: 8 detik), cukup 1 lintasan (strict dulu, lalu relaxed).
+    local nowH = os.clock()
+    if getgc and (nowH - lastHeapScan) > (force and 8 or 30) then
+        lastHeapScan = nowH
+        local okG, objs = pcall(getgc, true)
+        if okG and type(objs) == "table" then
+            local relaxed = nil
             for _, v in ipairs(objs) do
                 if type(v) == "table" and type(rawget(v, "slots")) == "table" and type(rawget(v, "capacity")) == "number" then
-                    backpack = v
-                    return backpack
+                    if rawget(v, "selected") ~= nil or v.select ~= nil then
+                        backpack = v
+                        return backpack
+                    end
+                    relaxed = relaxed or v
                 end
+            end
+            if relaxed and not backpack then
+                backpack = relaxed
+                return backpack
             end
         end
     end
@@ -1104,7 +1103,7 @@ ensureItemIcon = PnB_throttle(
     ensureItemIcon,
     function() return ItemIcon end,
     function(d) return (d and type(d.new) == "function") end,
-    1e9, 15) :: any
+    1e9, 60) :: any
 ensureNet = PnB_throttle(
     ensureNet,
     function() return Net end,
@@ -2237,6 +2236,7 @@ end
 
 local pickerModal: any = nil
 local lastBagHeal = 0
+local lastPickerSig: string? = nil
 local lastCountScan = 0
 local cachedCountScan: {[number]: number} = {}
 local searchBox: any = nil
@@ -4398,9 +4398,8 @@ do
                     return n
                 end
                 local isEmpty = (not bp) or nSlots(bp.slots) == 0
-                if isEmpty and (forceHeal == true or os.clock() - lastBagHeal > 10) then
+                if isEmpty and (forceHeal == true or os.clock() - lastBagHeal > 30) then
                     lastBagHeal = os.clock()
-                    App = nil
                     backpack = nil
                     bp = refreshBackpackReference(true)
                 end
@@ -4458,7 +4457,7 @@ do
             -- Fallback: struktur slots tidak terbaca -> pakai inv:count(id) untuk tiap id farmable di ItemDB
             if #bagSlots == 0 and ItemDB and app and app.inv and type(app.inv.count) == "function" then
                 local nowT = os.clock()
-                if forceHeal == true or nowT - lastCountScan > 5 then
+                if forceHeal == true or nowT - lastCountScan > 20 then
                     lastCountScan = nowT
                     cachedCountScan = {}
                     for id, it in pairs(ItemDB) do
@@ -4614,9 +4613,26 @@ do
         -- Auto sync jika modal picker sedang terbuka
         task.spawn(function()
             while sg and sg.Parent do
-                task.wait(2.0)
+                task.wait(3.0)
                 if pickerModal and pickerModal.Visible and populateBlockPicker and not searchBox:IsFocused() then
-                    populateBlockPicker(searchBox and searchBox.Text or "")
+                    -- ⚡ bangun ulang daftar HANYA kalau isi tas / pilihan berubah (dulu tiap 2 detik = berat)
+                    local parts = {tostring(state.selectedBlockId)}
+                    for _, b in ipairs(state.selectedBlocks) do
+                        table.insert(parts, b.id .. ":" .. PnB_getItemCount(b.id))
+                    end
+                    local bpNow = backpack
+                    if bpNow and type(bpNow.slots) == "table" then
+                        for _, sl in pairs(bpNow.slots) do
+                            if type(sl) == "table" then
+                                table.insert(parts, tostring(sl.id or sl[1]) .. "x" .. tostring(sl.n or sl.count or sl[2]))
+                            end
+                        end
+                    end
+                    local sig = table.concat(parts, ",")
+                    if sig ~= lastPickerSig then
+                        lastPickerSig = sig
+                        populateBlockPicker(searchBox and searchBox.Text or "")
+                    end
                 end
                 if updatePickButton then updatePickButton() end
             end
@@ -4633,6 +4649,7 @@ do
                 if mx + 260 > vp.X then mx = math.max(4, hubWin.AbsolutePosition.X - 268) end
                 pickerModal.Position = UDim2.fromOffset(mx, math.max(4, hubWin.AbsolutePosition.Y))
                 refreshBackpackReference()
+                lastPickerSig = nil
                 populateBlockPicker(searchBox and searchBox.Text or "")
             end
         end)
