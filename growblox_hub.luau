@@ -11,9 +11,12 @@
 -- =========================================================================
 
 if not game:IsLoaded() then game.Loaded:Wait() end
-if game.PlaceId ~= 112863874972771 then
-    warn("[GrowbloxHub] Bukan game Growblox, script dihentikan.")
-    return
+-- Penjaga LUNAK: kalau PlaceId berubah (update game / pindah place) script tetap jalan,
+-- hanya memberi peringatan. Tambahkan PlaceId baru ke daftar ini kalau mau peringatannya hilang.
+local KNOWN_PLACE_IDS = {[112863874972771] = true, [113448687145837] = true}
+local KNOWN_GAME_IDS = {[10773501077] = true} -- GameId (universe) Growblox: tetap valid walau PlaceId berganti
+if not KNOWN_PLACE_IDS[game.PlaceId] and not KNOWN_GAME_IDS[game.GameId] then
+    warn(string.format("[GrowbloxHub] PlaceId %s (GameId %s) belum dikenal, script tetap dijalankan. Pastikan kamu di game Growblox.", tostring(game.PlaceId), tostring(game.GameId)))
 end
 
 local genv = getgenv() :: any
@@ -178,9 +181,6 @@ Hub.define("PnB", {order = 1, icon = "🧱", label = "Put & Break", sub = "PnB +
 -- 🛡️ AutoExec Safety Guard: Tunggu game siap & pastikan berada di game Growblox
 if not game:IsLoaded() then
     game.Loaded:Wait()
-end
-if game.PlaceId ~= 112863874972771 then
-    return
 end
 
 local set_id = (setthreadidentity or setidentity or function(_) end) :: any
