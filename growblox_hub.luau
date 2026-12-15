@@ -150,7 +150,7 @@ function Hub.beforeStart(id: string)
     end
 end
 
-function Hub.stopAll()
+function Hub.stopAll(quiet: boolean?)
     local n = 0
     for _, oid in ipairs(Hub.order) do
         local m = Hub.modules[oid]
@@ -162,13 +162,291 @@ function Hub.stopAll()
             end
         end
     end
-    Hub.toast(n > 0 and ("⏹ " .. n .. " modul dihentikan") or "Tidak ada modul yang berjalan")
+    if not quiet then
+        Hub.toast(n > 0 and ("⏹ " .. n .. " modul dihentikan") or "Tidak ada modul yang berjalan")
+    end
 end
 
 -- =========================================================================
 -- 🧩 MODUL (diinisialisasi saat tab pertama kali dibuka)
 -- =========================================================================
 
+
+-- =========================================================================
+-- 💾 CONFIG: simpan / muat / auto-load (inti penyimpanan, tab UI ada di modul "Config")
+--   File:  GrowbloxHub/configs/<nama>.json   |   GrowbloxHub/autoload.txt
+--   Tiap modul mendaftarkan Hub.registerConfig(id, ambil, terapkan).
+--   Tanpa writefile/readfile: config hanya disimpan di memori selama sesi.
+-- =========================================================================
+local HttpService = game:GetService("HttpService")
+Hub.cfg = {}
+local CFG_ROOT, CFG_DIR = "GrowbloxHub", "GrowbloxHub/configs"
+local AUTO_FILE, INDEX_FILE = "GrowbloxHub/autoload.txt", "GrowbloxHub/index.json"
+local hasFS = type(writefile) == "function" and type(readfile) == "function"
+    and type(isfile) == "function" and type(makefolder) == "function" and type(isfolder) == "function"
+local mem: any = genv.GrowbloxHub_Mem or {configs = {}, autoload = nil}
+genv.GrowbloxHub_Mem = mem
+Hub.cfg.hasFS = hasFS
+
+function Hub.registerConfig(id: string, getFn: any, applyFn: any)
+    if Hub.modules[id] then Hub.modules[id].cfg = {get = getFn, apply = applyFn} end
+end
+
+local function ensureDirs()
+    if not hasFS then return end
+    pcall(function()
+        if not isfolder(CFG_ROOT) then makefolder(CFG_ROOT) end
+        if not isfolder(CFG_DIR) then makefolder(CFG_DIR) end
+    end)
+end
+
+function Hub.cfg.sanitize(name: any): string?
+    if type(name) ~= "string" then return nil end
+    local s = string.gsub(name, "[^%w%-%_%. ]", "")
+    s = string.gsub(s, "^%s+", "")
+    s = string.gsub(s, "%s+$", "")
+    s = string.gsub(s, "%s+", "_")
+    if #s == 0 then return nil end
+    return string.sub(s, 1, 40)
+end
+
+local function readIndex(): {string}
+    local names: {string} = {}
+    if hasFS and isfile(INDEX_FILE) then
+        local ok, arr = pcall(function() return HttpService:JSONDecode(readfile(INDEX_FILE)) end)
+        if ok and type(arr) == "table" then
+            for _, n in ipairs(arr) do
+                if type(n) == "string" then table.insert(names, n) end
+            end
+        end
+    end
+    return names
+end
+local function writeIndex(names: {string})
+    if not hasFS then return end
+    pcall(function() writefile(INDEX_FILE, HttpService:JSONEncode(names)) end)
+end
+
+function Hub.cfg.list(): {string}
+    local names: {string} = {}
+    if hasFS then
+        local seen: {[string]: boolean} = {}
+        if type(listfiles) == "function" then
+            local ok, files = pcall(listfiles, CFG_DIR)
+            if ok and type(files) == "table" then
+                for _, f in ipairs(files) do
+                    local n = string.match(tostring(f), "([^/\\]+)%.json$")
+                    if n and not seen[n] then
+                        seen[n] = true
+                        table.insert(names, n)
+                    end
+                end
+            end
+        end
+        if #names == 0 then
+            for _, n in ipairs(readIndex()) do
+                if isfile(CFG_DIR .. "/" .. n .. ".json") and not seen[n] then
+                    seen[n] = true
+                    table.insert(names, n)
+                end
+            end
+        end
+    else
+        for n in pairs(mem.configs) do table.insert(names, n) end
+    end
+    table.sort(names, function(a, b) return string.lower(a) < string.lower(b) end)
+    return names
+end
+
+function Hub.cfg.exists(name: string): boolean
+    if hasFS then return isfile(CFG_DIR .. "/" .. name .. ".json") end
+    return mem.configs[name] ~= nil
+end
+
+function Hub.cfg.load(name: string): any
+    if hasFS then
+        local path = CFG_DIR .. "/" .. name .. ".json"
+        if not isfile(path) then return nil end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+        return (ok and type(data) == "table") and data or nil
+    end
+    return mem.configs[name]
+end
+
+function Hub.cfg.write(name: string, data: any): (boolean, string?)
+    if hasFS then
+        ensureDirs()
+        local okE, json = pcall(function() return HttpService:JSONEncode(data) end)
+        if not okE then return false, "gagal encode JSON" end
+        local okW, err = pcall(writefile, CFG_DIR .. "/" .. name .. ".json", json)
+        if not okW then return false, tostring(err) end
+        local idx = readIndex()
+        local found = false
+        for _, n in ipairs(idx) do if n == name then found = true end end
+        if not found then
+            table.insert(idx, name)
+            writeIndex(idx)
+        end
+        return true
+    end
+    mem.configs[name] = data
+    return true
+end
+
+function Hub.cfg.delete(name: string): boolean
+    if Hub.cfg.getAutoload() == name then Hub.cfg.setAutoload(nil) end
+    if hasFS then
+        local path = CFG_DIR .. "/" .. name .. ".json"
+        if type(delfile) == "function" and isfile(path) then pcall(delfile, path) end
+        local idx = readIndex()
+        for i = #idx, 1, -1 do
+            if idx[i] == name then table.remove(idx, i) end
+        end
+        writeIndex(idx)
+        return not isfile(path)
+    end
+    mem.configs[name] = nil
+    return true
+end
+
+function Hub.cfg.getAutoload(): string?
+    local name: string? = nil
+    if hasFS then
+        if isfile(AUTO_FILE) then
+            local ok, txt = pcall(readfile, AUTO_FILE)
+            if ok and type(txt) == "string" then
+                local s = string.gsub(txt, "%s+", "")
+                if #s > 0 then name = s end
+            end
+        end
+    else
+        name = mem.autoload
+    end
+    if name and Hub.cfg.exists(name) then return name end
+    return nil
+end
+
+function Hub.cfg.setAutoload(name: string?)
+    if hasFS then
+        ensureDirs()
+        pcall(writefile, AUTO_FILE, name or "")
+    else
+        mem.autoload = name
+    end
+end
+
+-- kumpulkan pengaturan dari modul yang sudah dibuka (bagian modul lain di config lama dipertahankan)
+function Hub.cfg.collect(existing: any?): (any, {string})
+    local data: any = existing or {}
+    data.version = 1
+    data.savedAt = os.time()
+    if type(data.modules) ~= "table" then data.modules = {} end
+    local saved: {string} = {}
+    for _, id in ipairs(Hub.order) do
+        local m = Hub.modules[id]
+        if m.loaded and m.cfg and m.cfg.get then
+            local ok, sec = pcall(m.cfg.get)
+            if ok and type(sec) == "table" then
+                data.modules[id] = sec
+                table.insert(saved, m.short or m.label)
+            end
+        end
+    end
+    return data, saved
+end
+
+-- terapkan config: modul yang belum dibuka dimuat dulu, lalu pengaturannya diisi
+function Hub.cfg.applyData(data: any): (boolean, string)
+    if type(data) ~= "table" or type(data.modules) ~= "table" then
+        return false, "format config tidak valid"
+    end
+    Hub.stopAll(true) -- hentikan bot yang jalan supaya perubahan aman
+    local names: {string} = {}
+    for _, id in ipairs(Hub.order) do
+        local sec = data.modules[id]
+        local m = Hub.modules[id]
+        if sec ~= nil and m and m.cfg and m.cfg.apply then
+            if Hub.ensureLoaded(id, 60) then
+                local ok, err = pcall(m.cfg.apply, sec)
+                if ok then
+                    table.insert(names, m.short or m.label)
+                else
+                    warn("[GrowbloxHub] Config " .. id .. " gagal diterapkan: " .. tostring(err))
+                end
+            else
+                warn("[GrowbloxHub] Modul " .. id .. " gagal dimuat, config dilewati.")
+            end
+        end
+    end
+    if #names == 0 then return false, "tidak ada bagian config yang bisa diterapkan" end
+    return true, table.concat(names, ", ")
+end
+
+-- autoload: dijalankan saat hub mulai DAN setiap kali pemain masuk ke world
+Hub.cfg.autoloadPending = false
+Hub.cfg.busy = false
+Hub.cfg.scheduled = false
+function Hub.cfg.autoloadNow()
+    if Hub.cfg.busy then return end
+    local name = Hub.cfg.getAutoload()
+    if not name then
+        Hub.cfg.autoloadPending = false
+        return
+    end
+    local data = Hub.cfg.load(name)
+    if not data then
+        Hub.toast("⚠ Auto-load: config '" .. name .. "' tidak terbaca")
+        Hub.cfg.autoloadPending = false
+        return
+    end
+    Hub.cfg.busy = true
+    local ok, msg = Hub.cfg.applyData(data)
+    Hub.cfg.busy = false
+    if ok then Hub.cfg.autoloadPending = false end
+    Hub.toast(ok and ("✅ Auto-load '" .. name .. "' (" .. msg .. ")") or ("⚠ Auto-load gagal: " .. msg))
+end
+
+-- pantau status masuk-world (ringan: cek tiap 2 detik lewat PnB.isInWorld, hanya baca GUI)
+-- Auto-load dijalankan ulang tiap kali pemain MASUK world (dari menu / pindah world),
+-- karena hub tetap hidup saat pindah world dan posisi config berlaku per world.
+function Hub.cfg.startWatcher(guiRoot: Instance)
+    task.spawn(function()
+        local wasIn: boolean? = nil
+        local lastWorld: string? = nil
+        while guiRoot.Parent do
+            task.wait(2)
+            local m = Hub.modules.PnB
+            local api = m and m.loaded and m.api
+            if api and api.isInWorld then
+                local okI, r = pcall(api.isInWorld)
+                local inW = okI and r == true
+                local wName: string? = nil
+                if inW and api.worldName then
+                    local okN, n = pcall(api.worldName)
+                    if okN and type(n) == "string" and #n > 0 then wName = n end
+                end
+                local entered = false
+                if wasIn ~= nil and inW and (not wasIn or (wName ~= nil and lastWorld ~= nil and wName ~= lastWorld)) then
+                    entered = true
+                end
+                wasIn = inW
+                lastWorld = inW and wName or nil
+                if inW and (entered or Hub.cfg.autoloadPending) and Hub.cfg.getAutoload()
+                    and not Hub.cfg.busy and not Hub.cfg.scheduled then
+                    Hub.cfg.scheduled = true
+                    task.spawn(function()
+                        task.wait(2.5) -- beri waktu data world selesai dimuat
+                        local okC, stillIn = pcall(api.isInWorld)
+                        if okC and stillIn == true then
+                            pcall(Hub.cfg.autoloadNow)
+                        end
+                        Hub.cfg.scheduled = false
+                    end)
+                end
+            end
+        end
+    end)
+end
 Hub.define("PnB", {order = 1, icon = "🧱", label = "Put & Break", sub = "PnB + Auto Claim", short = "PnB", theme = false, init = function(Hub, page)
 -- =========================================================================
 -- 🧱 PUT & BREAK (PnB) & AUTO CLAIM SCRIPT (PRO V7.1 - CLEAN & PURE ENGINE)
@@ -4766,6 +5044,7 @@ do
                 and "↔ Stok di KIRI  (Stok x-2 | Seed x+2)"
                 or "↔ Stok di KANAN  (Stok x+2 | Seed x-2)"
         end
+        state.refreshSide = updateSideBtn
         updateSideBtn()
         sideBtn.MouseButton1Click:Connect(function()
             elevate()
@@ -4948,6 +5227,11 @@ do
                 refreshMatrixUI()
             end)
         end
+        state.refreshDirMode = function()
+            dirBtn.Text = dirText()
+            modeBtn.Text = "Mode: " .. tostring(state.mode)
+            if refreshMatrixUI then refreshMatrixUI() end
+        end
     end
     buildDirectionAndMatrixSection()
 
@@ -4987,6 +5271,7 @@ do
         end)
         updateSpeedLabel()
     
+        state.refreshSpeed = updateSpeedLabel
         -- ---------- AUTO REJOIN ----------
         local rejoinToggleBtn = mk("TextButton", scrollFrame, {Size = UDim2.new(1, 0, 0, 24), TextSize = 10}, 6)
         rejoinStatusLabel = mk("TextLabel", scrollFrame, {Size = UDim2.new(1, 0, 0, 14), TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd})
@@ -4996,6 +5281,7 @@ do
             rejoinToggleBtn.TextColor3 = state.autoRejoinWorld and T.white or T.text
             rejoinStatusLabel.Text = string.format("World: %s | warp Door -> Stand", state.savedWorldName or "---")
         end
+        state.refreshRejoin = updateRejoinUI
         updateRejoinUI()
         rejoinToggleBtn.MouseButton1Click:Connect(function()
             elevate()
@@ -5186,7 +5472,92 @@ Hub.registerModule("PnB", {
         if state.autoPnB and genv.PnB_Actions then genv.PnB_Actions.togglePnB(false) end
     end,
     cleanup = function() if genv.PnB_Cleanup then genv.PnB_Cleanup() end end,
+    isInWorld = function() return isPlayerInWorld() end,
+    worldName = function() return getCurrentWorldName() end,
 })
+
+-- 💾 Config PnB (dipakai tab Config di Hub)
+local function cfgPos(p: any): any
+    if type(p) == "table" and tonumber(p.x) and tonumber(p.y) then
+        return {x = math.floor(tonumber(p.x) :: number), y = math.floor(tonumber(p.y) :: number)}
+    end
+    return nil
+end
+
+Hub.registerConfig("PnB", function()
+    syncActiveIntoList()
+    local blocks = {}
+    for _, b in ipairs(state.selectedBlocks) do
+        table.insert(blocks, {id = b.id, name = tostring(b.name)})
+    end
+    local tiles = {}
+    for k, v in pairs(state.customTiles) do
+        if v then tiles[tostring(k)] = true end
+    end
+    return {
+        direction = state.direction, mode = state.mode, customTiles = tiles,
+        punchDelay = state.punchDelay, autoRejoinWorld = state.autoRejoinWorld, stockSide = state.stockSide,
+        standPos = state.standPos, stockPos = state.stockPos, seedDropPos = state.seedDropPos,
+        targetSeedId = state.targetSeedId, blocks = blocks, activeBlockId = state.selectedBlockId,
+    }
+end, function(t: any)
+    if type(t) ~= "table" then return end
+    if t.direction == "Kiri" or t.direction == "Kanan" then state.direction = t.direction end
+    if type(t.mode) == "string" then state.mode = t.mode end
+    if tonumber(t.punchDelay) then state.punchDelay = math.clamp(tonumber(t.punchDelay) :: number, 0.06, 0.40) end
+    if type(t.autoRejoinWorld) == "boolean" then state.autoRejoinWorld = t.autoRejoinWorld end
+    if t.stockSide == "Kiri" or t.stockSide == "Kanan" then state.stockSide = t.stockSide end
+
+    -- posisi
+    local sp, kp, dp = cfgPos(t.standPos), cfgPos(t.stockPos), cfgPos(t.seedDropPos)
+    if sp then state.standPos = sp end
+    if kp then state.stockPos = kp end
+    if dp then state.seedDropPos = dp end
+    if genv.AutoBreakCustom then
+        if sp then genv.AutoBreakCustom.StandPos = sp end
+        if kp then genv.AutoBreakCustom.StockPos = kp end
+        if dp then genv.AutoBreakCustom.SeedDropPos = dp end
+    end
+
+    -- block terpilih (aktif = yang tersimpan)
+    if type(t.blocks) == "table" and #t.blocks > 0 then
+        state.selectedBlocks = {}
+        for _, b in ipairs(t.blocks) do
+            if type(b) == "table" and tonumber(b.id) then
+                table.insert(state.selectedBlocks, {id = tonumber(b.id) :: number, name = tostring(b.name or ("Item " .. tostring(b.id)))})
+            end
+        end
+        local act: any = nil
+        for _, b in ipairs(state.selectedBlocks) do
+            if b.id == tonumber(t.activeBlockId) then act = b break end
+        end
+        act = act or state.selectedBlocks[1]
+        if act then setActiveBlock(act.id, act.name) end
+    end
+
+    -- tile persis seperti tersimpan (setelah block, supaya kebijakan otomatis tidak menimpa)
+    if type(t.customTiles) == "table" then
+        state.customTiles = {}
+        for k, v in pairs(t.customTiles) do
+            if v == true then state.customTiles[tostring(k)] = true end
+        end
+    end
+    if tonumber(t.targetSeedId) then
+        state.targetSeedId = tonumber(t.targetSeedId)
+        if genv.AutoBreakCustom then genv.AutoBreakCustom.TargetSeedID = tostring(state.targetSeedId) end
+        if seedIdInput then seedIdInput.Text = tostring(state.targetSeedId) end
+    end
+
+    -- segarkan UI
+    if state.refreshDirMode then pcall(state.refreshDirMode) end
+    if state.refreshSpeed then pcall(state.refreshSpeed) end
+    if state.refreshRejoin then pcall(state.refreshRejoin) end
+    if state.refreshSide then pcall(state.refreshSide) end
+    if updatePosUI then pcall(updatePosUI) end
+    if updateSeedUI then pcall(updateSeedUI) end
+    if updatePickButton then pcall(updatePickButton) end
+    if state.matrixRefresh then pcall(state.matrixRefresh) end
+end)
 
 genv.PnB_Cleanup = function()
     state.autoPnB = false
@@ -6955,6 +7326,59 @@ local function toggleRunning()
     end
 end
 
+-- 💾 Config Plant (dipakai tab Config di Hub)
+Hub.registerConfig("Plant", function()
+    return {
+        seedId = Config.SelectedSeedId, seedName = Config.SelectedSeedName,
+        moveSpeed = Config.MoveSpeed, placeDelay = Config.PlaceDelay,
+        pattern = Config.Pattern, autoClimb = Config.AutoClimb,
+        sweepDir = Config.SweepDir, autoReverse = Config.AutoReverse,
+    }
+end, function(t: any)
+    if type(t) ~= "table" then return end
+    if tonumber(t.seedId) then
+        Config.SelectedSeedId = tonumber(t.seedId) :: number
+        Config.SelectedSeedName = tostring(t.seedName or Config.SelectedSeedName)
+        selectedLabel.Text = "Seed: " .. Config.SelectedSeedName .. " (ID: " .. Config.SelectedSeedId .. ")"
+        pcall(function() countLabel.Text = "Di Tas: " .. getSeedCount(Config.SelectedSeedId) .. " seed" end)
+        pcall(updateSelectedIcon, Config.SelectedSeedId)
+    end
+    if tonumber(t.placeDelay) then
+        Config.PlaceDelay = math.clamp(tonumber(t.placeDelay) :: number, 0.16, 0.50)
+        plantDelayLabel.Text = string.format("Plant Delay: %.2fs (Standar Game)", Config.PlaceDelay)
+    end
+    if tonumber(t.moveSpeed) then
+        Config.MoveSpeed = math.clamp(tonumber(t.moveSpeed) :: number, 0.18, 0.50)
+        moveSpeedLabel.Text = string.format("Move Speed: %.2fs (Anti-Rubberband)", Config.MoveSpeed)
+    end
+    if t.pattern == "5_ROW" then
+        Config.Pattern = "5_ROW"
+        reachLimit = 5.40
+        patternBtn.Text = "Pola: 💎 5 Row (Ring of Range 11x11)"
+        patternBtn.TextColor3 = Color3.fromRGB(190, 140, 255)
+        tierStatusLabel.Text = "🌿 Jangkauan: 5 Row (Ring 11x11)"
+    elseif t.pattern == "3_ROW" then
+        Config.Pattern = "3_ROW"
+        reachLimit = 2.40
+        patternBtn.Text = "Pola: 🌿 3 Row (Jangkauan Normal 5x5)"
+        patternBtn.TextColor3 = Color3.fromRGB(120, 240, 180)
+        tierStatusLabel.Text = "🌿 Jangkauan: 3 Row (Normal 5x5)"
+    end
+    if type(t.autoClimb) == "boolean" then
+        Config.AutoClimb = t.autoClimb
+        climbBtn.Text = Config.AutoClimb and "🦘 Lompat Naik Otomatis: ON" or "🦘 Lompat Naik Otomatis: OFF"
+        climbBtn.TextColor3 = Config.AutoClimb and Color3.fromRGB(110, 240, 160) or Color3.fromRGB(200, 205, 220)
+    end
+    if t.sweepDir == 1 or t.sweepDir == -1 then Config.SweepDir = t.sweepDir end
+    if type(t.autoReverse) == "boolean" then Config.AutoReverse = t.autoReverse end
+    local d = (Config.SweepDir == 1) and "➡ Kanan" or "⬅ Kiri"
+    if Config.AutoReverse then
+        dirBtn.Text = string.format("Arah Sweep: %s (Auto Reverse: ON)", d)
+    else
+        dirBtn.Text = string.format("Arah Sweep: %s Saja (Sekali Jalan)", d)
+    end
+end)
+
 Hub.registerModule("Plant", {
     isRunning = function() return Config.Running == true end,
     stop = function() if Config.Running then toggleRunning() end end,
@@ -8545,6 +8969,36 @@ dirBtn.MouseButton1Click:Connect(function()
     dirBtn.Text = string.format("Arah Jalan: %s", Config.SweepDir == 1 and "➡ Kanan" or "⬅ Kiri")
 end)
 
+-- 💾 Config Harvest (dipakai tab Config di Hub)
+Hub.registerConfig("Harvest", function()
+    return {
+        treeId = Config.SelectedTreeId, treeName = Config.SelectedTreeName,
+        harvestPattern = Config.HarvestPattern, autoClimb = Config.AutoClimb,
+        sweepDir = Config.SweepDir, moveSpeed = Config.MoveSpeed,
+    }
+end, function(t: any)
+    if type(t) ~= "table" then return end
+    if tonumber(t.treeId) ~= nil then
+        Config.SelectedTreeId = tonumber(t.treeId) :: number
+        Config.SelectedTreeName = tostring(t.treeName or Config.SelectedTreeName)
+        selectedLabel.Text = "🎯 Target: " .. Config.SelectedTreeName
+        pcall(function() updateSearchResults(searchBox.Text) end)
+    end
+    if type(t.harvestPattern) == "string" then setPatternById(t.harvestPattern) end
+    if type(t.autoClimb) == "boolean" then
+        Config.AutoClimb = t.autoClimb
+        updateClimbUI()
+    end
+    if t.sweepDir == 1 or t.sweepDir == -1 then
+        Config.SweepDir = t.sweepDir
+        dirBtn.Text = string.format("Arah Jalan: %s", Config.SweepDir == 1 and "➡ Kanan" or "⬅ Kiri")
+    end
+    if tonumber(t.moveSpeed) then
+        Config.MoveSpeed = math.clamp(tonumber(t.moveSpeed) :: number, 0.14, 0.45)
+        moveSpeedLabel.Text = string.format("Move Speed: %.2fs (Anti-Rubberband)", Config.MoveSpeed)
+    end
+end)
+
 -- Speed controls are hooked above
 
 -- =========================================================================
@@ -9089,6 +9543,181 @@ end})
 
 
 -- =========================================================================
+-- 💾 TAB CONFIG (UI)
+-- =========================================================================
+Hub.define("Config", {order = 4, icon = "💾", label = "Config", sub = "Simpan & auto-load", short = "Cfg", theme = false, init = function(Hub, page)
+    local body = mk("ScrollingFrame", page, {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    })
+    do
+        local l = Instance.new("UIListLayout")
+        l.Padding = UDim.new(0, 8)
+        l.SortOrder = Enum.SortOrder.LayoutOrder
+        l.Parent = body
+        local p = Instance.new("UIPadding")
+        p.PaddingTop, p.PaddingBottom = UDim.new(0, 10), UDim.new(0, 12)
+        p.PaddingLeft, p.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
+        p.Parent = body
+    end
+    local ord = 0
+    local function nextOrd(): number ord += 1 return ord end
+
+    mk("TextLabel", body, {Size = UDim2.new(1, 0, 0, 20), Text = "💾  Konfigurasi", Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd()})
+    mk("TextLabel", body, {
+        Size = UDim2.new(1, 0, 0, 30), TextWrapped = true, TextSize = 9, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(),
+        Text = Hub.cfg.hasFS and "Tersimpan permanen di folder GrowbloxHub/configs (workspace executor)."
+            or "⚠ Executor tidak punya writefile/readfile: config hanya tersimpan selama sesi ini.",
+    })
+
+    -- nama + simpan
+    local saveCard = mk("Frame", body, {Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = C.card, LayoutOrder = nextOrd()}, 8)
+    local nameBox = mk("TextBox", saveCard, {
+        Size = UDim2.new(1, -112, 0, 28), Position = UDim2.fromOffset(6, 6), BackgroundColor3 = C.bg,
+        Text = "", PlaceholderText = "nama config...", PlaceholderColor3 = C.sub, ClearTextOnFocus = false, TextSize = 12,
+    }, 6)
+    local saveBtn = mk("TextButton", saveCard, {
+        Size = UDim2.fromOffset(94, 28), Position = UDim2.new(1, -100, 0, 6), BackgroundColor3 = C.accent,
+        Text = "💾 Simpan", Font = Enum.Font.GothamBold, TextSize = 11,
+    }, 6)
+
+    mk("TextLabel", body, {Size = UDim2.new(1, 0, 0, 14), Text = "CONFIG TERSIMPAN  (klik baris = pilih)", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd()})
+    local listFrame = mk("Frame", body, {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = nextOrd()})
+    do
+        local l = Instance.new("UIListLayout")
+        l.Padding = UDim.new(0, 5)
+        l.SortOrder = Enum.SortOrder.LayoutOrder
+        l.Parent = listFrame
+    end
+
+    local autoLabel = mk("TextLabel", body, {Size = UDim2.new(1, 0, 0, 16), TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd()})
+    local autoOffBtn = mk("TextButton", body, {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = C.card, Text = "✖  Matikan Auto-load", TextColor3 = C.sub,
+        Font = Enum.Font.GothamBold, TextSize = 11, LayoutOrder = nextOrd(),
+    }, 8)
+    mk("TextLabel", body, {
+        Size = UDim2.new(1, 0, 0, 58), TextWrapped = true, TextSize = 9, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(),
+        Text = "Yang tersimpan: pengaturan modul yang sudah pernah dibuka (block, posisi, arah, mode, tile, delay, pola, seed/pohon). ★ = dimuat otomatis tiap hub dijalankan. Posisi berlaku per world: pastikan config cocok dengan world yang dipakai.",
+    })
+
+    local selected: string? = nil
+    local armedDelete: string? = nil
+    local refreshList: any
+
+    local function doLoad(name: string)
+        local data = Hub.cfg.load(name)
+        if not data then
+            Hub.toast("⚠ Config '" .. name .. "' tidak terbaca")
+            return
+        end
+        Hub.toast("⏳ Memuat config '" .. name .. "'...")
+        task.spawn(function()
+            local ok, msg = Hub.cfg.applyData(data)
+            Hub.toast(ok and ("✅ Config '" .. name .. "' dimuat (" .. msg .. ")") or ("⚠ Gagal: " .. msg))
+        end)
+    end
+
+    refreshList = function()
+        for _, ch in ipairs(listFrame:GetChildren()) do
+            if ch:IsA("GuiObject") then ch:Destroy() end
+        end
+        local names = Hub.cfg.list()
+        local auto = Hub.cfg.getAutoload()
+        autoLabel.Text = auto and ("★ Auto-load aktif: " .. auto) or "Auto-load: mati"
+        autoLabel.TextColor3 = auto and C.green or C.sub
+        autoOffBtn.Visible = auto ~= nil
+        if #names == 0 then
+            mk("TextLabel", listFrame, {Size = UDim2.new(1, 0, 0, 28), Text = "(belum ada config tersimpan)", TextColor3 = C.sub, TextSize = 10, LayoutOrder = 1})
+            return
+        end
+        for i, name in ipairs(names) do
+            local isSel = (name == selected)
+            local row = mk("TextButton", listFrame, {Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = isSel and C.btn or C.card, Text = "", LayoutOrder = i}, 8)
+            if isSel then
+                local st = Instance.new("UIStroke")
+                st.Color = C.accent
+                st.Parent = row
+            end
+            mk("TextLabel", row, {Size = UDim2.new(1, -140, 1, 0), Position = UDim2.fromOffset(10, 0), Text = name, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
+            local loadBtn = mk("TextButton", row, {Size = UDim2.fromOffset(50, 24), Position = UDim2.new(1, -128, 0.5, -12), BackgroundColor3 = C.accent, Text = "Muat", Font = Enum.Font.GothamBold, TextSize = 10}, 6)
+            local starBtn = mk("TextButton", row, {Size = UDim2.fromOffset(32, 24), Position = UDim2.new(1, -72, 0.5, -12), BackgroundColor3 = (auto == name) and C.amber or C.bg, Text = (auto == name) and "★" or "☆", TextColor3 = (auto == name) and C.bg or C.sub, Font = Enum.Font.GothamBold, TextSize = 14}, 6)
+            local delBtn = mk("TextButton", row, {Size = UDim2.fromOffset(32, 24), Position = UDim2.new(1, -36, 0.5, -12), BackgroundColor3 = (armedDelete == name) and C.red or C.bg, Text = (armedDelete == name) and "?" or "🗑", TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12}, 6)
+
+            row.MouseButton1Click:Connect(function()
+                selected = name
+                nameBox.Text = name
+                refreshList()
+            end)
+            loadBtn.MouseButton1Click:Connect(function()
+                selected = name
+                nameBox.Text = name
+                doLoad(name)
+                refreshList()
+            end)
+            starBtn.MouseButton1Click:Connect(function()
+                if Hub.cfg.getAutoload() == name then
+                    Hub.cfg.setAutoload(nil)
+                    Hub.toast("Auto-load dimatikan")
+                else
+                    Hub.cfg.setAutoload(name)
+                    Hub.toast("★ '" .. name .. "' akan dimuat otomatis")
+                end
+                refreshList()
+            end)
+            delBtn.MouseButton1Click:Connect(function()
+                if armedDelete == name then
+                    armedDelete = nil
+                    Hub.cfg.delete(name)
+                    if selected == name then selected = nil end
+                    Hub.toast("🗑 Config '" .. name .. "' dihapus")
+                else
+                    armedDelete = name
+                    task.delay(3, function()
+                        if armedDelete == name then
+                            armedDelete = nil
+                            if listFrame.Parent then refreshList() end
+                        end
+                    end)
+                end
+                refreshList()
+            end)
+        end
+    end
+
+    saveBtn.MouseButton1Click:Connect(function()
+        local name = Hub.cfg.sanitize(nameBox.Text)
+        if not name then
+            Hub.toast("⚠ Isi nama config dulu")
+            return
+        end
+        local data, saved = Hub.cfg.collect(Hub.cfg.load(name))
+        local hasAny = false
+        for _ in pairs(data.modules) do hasAny = true break end
+        if not hasAny then
+            Hub.toast("⚠ Buka tab PnB / Plant / Harvest dulu sebelum menyimpan")
+            return
+        end
+        local ok, err = Hub.cfg.write(name, data)
+        if ok then
+            selected = name
+            nameBox.Text = name
+            Hub.toast("💾 '" .. name .. "' disimpan" .. (#saved > 0 and (" (" .. table.concat(saved, ", ") .. ")") or " (bagian lama dipertahankan)"))
+        else
+            Hub.toast("⚠ Gagal menyimpan: " .. tostring(err))
+        end
+        refreshList()
+    end)
+    autoOffBtn.MouseButton1Click:Connect(function()
+        Hub.cfg.setAutoload(nil)
+        Hub.toast("Auto-load dimatikan")
+        refreshList()
+    end)
+
+    refreshList()
+end})
+
+
+-- =========================================================================
 -- 🖥️ HUB UI (sidebar tab kiri + konten kanan, tema biru gelap)
 -- =========================================================================
 local gui = Instance.new("ScreenGui")
@@ -9154,7 +9783,7 @@ stopAllBtn.MouseLeave:Connect(function() stopAllBtn.BackgroundColor3 = Color3.fr
 stopAllBtn.MouseButton1Click:Connect(function() Hub.stopAll() end)
 mk("TextLabel", side, {
     Size = UDim2.new(1, -16, 0, 40), Position = UDim2.new(0, 8, 1, -46),
-    Text = "v1.0  •  RightShift =\ntampil / sembunyi", TextColor3 = C.sub, TextSize = 9, TextWrapped = true,
+    Text = "v1.1  •  RightShift =\ntampil / sembunyi", TextColor3 = C.sub, TextSize = 9, TextWrapped = true,
 })
 
 -- ---------- konten ----------
@@ -9197,6 +9826,22 @@ function Hub.open(id: string)
         m.loadLabel.Visible = true
         table.insert(Hub.initQueue, m) -- dijalankan oleh thread utama (lihat loop di akhir script)
     end
+end
+
+-- tunggu sampai modul selesai dimuat (dipakai Config); dipanggil dari thread selain thread utama
+function Hub.ensureLoaded(id: string, timeout: number?): boolean
+    local m = Hub.modules[id]
+    if not m then return false end
+    if m.loaded then return true end
+    if not m.loading then
+        m.loading = true
+        table.insert(Hub.initQueue, m)
+    end
+    local t0 = os.clock()
+    while not m.loaded and m.loading and os.clock() - t0 < (timeout or 60) do
+        task.wait(0.1)
+    end
+    return m.loaded == true
 end
 
 -- init modul memakai thread utama script (konteks sama seperti script standalone,
@@ -9329,7 +9974,15 @@ end
 genv.GrowbloxHub_Cleanup = Hub.cleanup
 
 Hub.open(Hub.order[1])
-print("[GrowbloxHub] Siap. Tab: PnB • Plant • Harvest (modul dimuat saat tab dibuka).")
+print("[GrowbloxHub] Siap. Tab: PnB • Plant • Harvest • Config (modul dimuat saat tab dibuka).")
+
+-- auto-load config: sekarang (saat hub mulai) + setiap kali masuk world (lihat Hub.cfg.startWatcher)
+Hub.cfg.autoloadPending = true
+Hub.cfg.startWatcher(gui)
+task.spawn(function()
+    task.wait(0.5)
+    pcall(Hub.cfg.autoloadNow)
+end)
 
 -- thread utama tetap hidup: memproses antrean init modul (tab dibuka pertama kali)
 while gui.Parent do
