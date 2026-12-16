@@ -154,7 +154,10 @@ function Hub.stopAll(quiet: boolean?)
     local n = 0
     for _, oid in ipairs(Hub.order) do
         local m = Hub.modules[oid]
-        if m.api and m.api.isRunning and m.api.stop then
+        -- Modul persistent (Auto Rejoin) tidak boleh ikut dimatikan oleh
+        -- tombol Stop All / lifecycle modul lain. Toggle pada tabnya sendiri
+        -- tetap menjadi satu-satunya kontrol ON/OFF.
+        if m.persistent ~= true and m.api and m.api.isRunning and m.api.stop then
             local okR, running = pcall(m.api.isRunning)
             if okR and running then
                 pcall(m.api.stop)
@@ -2035,7 +2038,9 @@ print("[AutoRejoin] Auto Rejoin & Position Guardian (Ultra Pro V1.0) siap diguna
 
 Hub.registerModule("AutoRejoin", {
     isRunning = function() return state.enabled == true end,
-    stop = function() state.enabled = false; if updateStatusUI then updateStatusUI() end end,
+    -- Sengaja tidak mematikan Auto Rejoin dari lifecycle modul umum.
+    -- Pengguna tetap dapat OFF/ON melalui toggle khusus Auto Rejoin.
+    stop = function() end,
     cleanup = function() if cleanup then cleanup() end end,
 })
 end})
