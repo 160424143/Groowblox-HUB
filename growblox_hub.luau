@@ -180,6 +180,7 @@ end
 -- =========================================================================
 local HttpService = game:GetService("HttpService")
 Hub.cfg = {}
+Hub.cfg.options = {autoStart = false}
 local CFG_ROOT, CFG_DIR = "GrowbloxHub", "GrowbloxHub/configs"
 local AUTO_FILE, INDEX_FILE = "GrowbloxHub/autoload.txt", "GrowbloxHub/index.json"
 local hasFS = type(writefile) == "function" and type(readfile) == "function"
@@ -341,6 +342,7 @@ function Hub.cfg.collect(existing: any?): (any, {string})
     data.version = 1
     data.savedAt = os.time()
     if type(data.modules) ~= "table" then data.modules = {} end
+    data.options = {autoStart = Hub.cfg.options.autoStart == true}
     local saved: {string} = {}
     for _, id in ipairs(Hub.order) do
         local m = Hub.modules[id]
@@ -359,6 +361,10 @@ end
 function Hub.cfg.applyData(data: any): (boolean, string)
     if type(data) ~= "table" or type(data.modules) ~= "table" then
         return false, "format config tidak valid"
+    end
+    if type(data.options) == "table" then
+        Hub.cfg.options.autoStart = data.options.autoStart == true
+        if Hub.cfg.refreshOptions then pcall(Hub.cfg.refreshOptions) end
     end
     Hub.stopAll(true) -- hentikan bot yang jalan supaya perubahan aman
     local names: {string} = {}
@@ -380,6 +386,39 @@ function Hub.cfg.applyData(data: any): (boolean, string)
     end
     if #names == 0 then return false, "tidak ada bagian config yang bisa diterapkan" end
     return true, table.concat(names, ", ")
+end
+
+-- opsi: mulai PnB otomatis setelah masuk world (hanya dipicu oleh auto-load, bukan tombol Muat manual)
+Hub.cfg.autoStartWaiting = false
+function Hub.cfg.maybeAutoStart()
+    if Hub.cfg.options.autoStart ~= true or Hub.cfg.autoStartWaiting then return end
+    local m = Hub.modules.PnB
+    local api = m and m.loaded and m.api
+    if not (api and api.start and api.isInWorld and api.isRunning) then return end
+    Hub.cfg.autoStartWaiting = true
+    task.spawn(function()
+        local t0 = os.clock()
+        local ready = false
+        while os.clock() - t0 < 180 do
+            local okI, inW = pcall(api.isInWorld)
+            local okB, busy = pcall(api.isBusy or function() return false end)
+            if okI and inW == true and not (okB and busy == true) then
+                ready = true
+                break
+            end
+            task.wait(1)
+        end
+        if ready then
+            task.wait(3) -- tunggu jalan ke Pos Berdiri / data world stabil
+            local okR, running = pcall(api.isRunning)
+            local okI2, inW2 = pcall(api.isInWorld)
+            if okR and running ~= true and okI2 and inW2 == true then
+                pcall(api.start)
+                Hub.toast("▶ Auto-start PnB")
+            end
+        end
+        Hub.cfg.autoStartWaiting = false
+    end)
 end
 
 -- autoload: dijalankan saat hub mulai DAN setiap kali pemain masuk ke world
@@ -404,6 +443,7 @@ function Hub.cfg.autoloadNow()
     Hub.cfg.busy = false
     if ok then Hub.cfg.autoloadPending = false end
     Hub.toast(ok and ("✅ Auto-load '" .. name .. "' (" .. msg .. ")") or ("⚠ Auto-load gagal: " .. msg))
+    if ok then Hub.cfg.maybeAutoStart() end
 end
 
 -- pantau status masuk-world (ringan: cek tiap 2 detik lewat PnB.isInWorld, hanya baca GUI)
@@ -5474,6 +5514,10 @@ Hub.registerModule("PnB", {
     cleanup = function() if genv.PnB_Cleanup then genv.PnB_Cleanup() end end,
     isInWorld = function() return isPlayerInWorld() end,
     worldName = function() return getCurrentWorldName() end,
+    isBusy = function() return state.isRejoining == true end,
+    start = function()
+        if not state.autoPnB and genv.PnB_Actions then genv.PnB_Actions.togglePnB(true) end
+    end,
 })
 
 -- 💾 Config PnB (dipakai tab Config di Hub)
@@ -5494,11 +5538,17 @@ Hub.registerConfig("PnB", function()
     for k, v in pairs(state.customTiles) do
         if v then tiles[tostring(k)] = true end
     end
+    -- world: world live kalau sedang di dalam world, kalau tidak pakai world terakhir yang diingat
+    local worldNow: string? = nil
+    local okW, inW = pcall(isPlayerInWorld)
+    if okW and inW then worldNow = getCurrentWorldName() end
+    worldNow = worldNow or state.savedWorldName or genv.PnB_SavedWorld
     return {
         direction = state.direction, mode = state.mode, customTiles = tiles,
         punchDelay = state.punchDelay, autoRejoinWorld = state.autoRejoinWorld, stockSide = state.stockSide,
         standPos = state.standPos, stockPos = state.stockPos, seedDropPos = state.seedDropPos,
         targetSeedId = state.targetSeedId, blocks = blocks, activeBlockId = state.selectedBlockId,
+        worldName = worldNow,
     }
 end, function(t: any)
     if type(t) ~= "table" then return end
@@ -5507,6 +5557,11 @@ end, function(t: any)
     if tonumber(t.punchDelay) then state.punchDelay = math.clamp(tonumber(t.punchDelay) :: number, 0.06, 0.40) end
     if type(t.autoRejoinWorld) == "boolean" then state.autoRejoinWorld = t.autoRejoinWorld end
     if t.stockSide == "Kiri" or t.stockSide == "Kanan" then state.stockSide = t.stockSide end
+    -- world tujuan auto-rejoin (dipakai saat disconnect / script jalan lagi lewat autoexecute)
+    if type(t.worldName) == "string" and #t.worldName > 0 then
+        state.savedWorldName = t.worldName
+        genv.PnB_SavedWorld = t.worldName
+    end
 
     -- posisi
     local sp, kp, dp = cfgPos(t.standPos), cfgPos(t.stockPos), cfgPos(t.seedDropPos)
@@ -5557,6 +5612,10 @@ end, function(t: any)
     if updateSeedUI then pcall(updateSeedUI) end
     if updatePickButton then pcall(updatePickButton) end
     if state.matrixRefresh then pcall(state.matrixRefresh) end
+    -- pastikan watchdog auto-rejoin hidup supaya bot otomatis masuk world yang tersimpan
+    if state.autoRejoinWorld and startRejoinWatchdog and not state.rejoinThread then
+        pcall(startRejoinWatchdog)
+    end
 end)
 
 genv.PnB_Cleanup = function()
@@ -9595,9 +9654,31 @@ Hub.define("Config", {order = 4, icon = "💾", label = "Config", sub = "Simpan 
         Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = C.card, Text = "✖  Matikan Auto-load", TextColor3 = C.sub,
         Font = Enum.Font.GothamBold, TextSize = 11, LayoutOrder = nextOrd(),
     }, 8)
+    local autoStartBtn = mk("TextButton", body, {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = C.card, Text = "", Font = Enum.Font.GothamBold, TextSize = 10, LayoutOrder = nextOrd(),
+    }, 8)
+    local function refreshOptions()
+        local on = Hub.cfg.options.autoStart == true
+        autoStartBtn.Text = on and "▶  Auto-start PnB setelah masuk world: ON" or "▶  Auto-start PnB setelah masuk world: OFF"
+        autoStartBtn.TextColor3 = on and C.green or C.sub
+    end
+    Hub.cfg.refreshOptions = refreshOptions
+    autoStartBtn.MouseButton1Click:Connect(function()
+        Hub.cfg.options.autoStart = not Hub.cfg.options.autoStart
+        refreshOptions()
+        local auto = Hub.cfg.getAutoload()
+        local data = auto and Hub.cfg.load(auto)
+        if data then
+            data.options = {autoStart = Hub.cfg.options.autoStart}
+            Hub.cfg.write(auto, data)
+            Hub.toast("Opsi disimpan ke config auto-load '" .. auto .. "'")
+        else
+            Hub.toast("Opsi ikut tersimpan saat kamu menyimpan config")
+        end
+    end)
     mk("TextLabel", body, {
-        Size = UDim2.new(1, 0, 0, 58), TextWrapped = true, TextSize = 9, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(),
-        Text = "Yang tersimpan: pengaturan modul yang sudah pernah dibuka (block, posisi, arah, mode, tile, delay, pola, seed/pohon). ★ = dimuat otomatis tiap hub dijalankan. Posisi berlaku per world: pastikan config cocok dengan world yang dipakai.",
+        Size = UDim2.new(1, 0, 0, 72), TextWrapped = true, TextSize = 9, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(),
+        Text = "Yang tersimpan: pengaturan modul yang sudah pernah dibuka (block, posisi, arah, mode, tile, delay, pola, seed/pohon) + WORLD saat disimpan. ★ = dimuat otomatis tiap hub jalan dan tiap masuk world. Kalau disconnect lalu hub jalan lagi (autoexecute), bot otomatis join ke world tersimpan (butuh Auto Rejoin PnB aktif). Posisi berlaku per world.",
     })
 
     local selected: string? = nil
@@ -9638,7 +9719,10 @@ Hub.define("Config", {order = 4, icon = "💾", label = "Config", sub = "Simpan 
                 st.Color = C.accent
                 st.Parent = row
             end
-            mk("TextLabel", row, {Size = UDim2.new(1, -140, 1, 0), Position = UDim2.fromOffset(10, 0), Text = name, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
+            local cfgData = Hub.cfg.load(name)
+            local wname = cfgData and cfgData.modules and cfgData.modules.PnB and cfgData.modules.PnB.worldName
+            mk("TextLabel", row, {Size = UDim2.new(1, -140, 0, 16), Position = UDim2.fromOffset(10, 3), Text = name, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
+            mk("TextLabel", row, {Size = UDim2.new(1, -140, 0, 12), Position = UDim2.fromOffset(10, 19), Text = wname and ("🌍 " .. tostring(wname)) or "🌍 (world belum tersimpan)", TextColor3 = C.sub, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
             local loadBtn = mk("TextButton", row, {Size = UDim2.fromOffset(50, 24), Position = UDim2.new(1, -128, 0.5, -12), BackgroundColor3 = C.accent, Text = "Muat", Font = Enum.Font.GothamBold, TextSize = 10}, 6)
             local starBtn = mk("TextButton", row, {Size = UDim2.fromOffset(32, 24), Position = UDim2.new(1, -72, 0.5, -12), BackgroundColor3 = (auto == name) and C.amber or C.bg, Text = (auto == name) and "★" or "☆", TextColor3 = (auto == name) and C.bg or C.sub, Font = Enum.Font.GothamBold, TextSize = 14}, 6)
             local delBtn = mk("TextButton", row, {Size = UDim2.fromOffset(32, 24), Position = UDim2.new(1, -36, 0.5, -12), BackgroundColor3 = (armedDelete == name) and C.red or C.bg, Text = (armedDelete == name) and "?" or "🗑", TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12}, 6)
@@ -9701,7 +9785,8 @@ Hub.define("Config", {order = 4, icon = "💾", label = "Config", sub = "Simpan 
         if ok then
             selected = name
             nameBox.Text = name
-            Hub.toast("💾 '" .. name .. "' disimpan" .. (#saved > 0 and (" (" .. table.concat(saved, ", ") .. ")") or " (bagian lama dipertahankan)"))
+            local sw = data.modules.PnB and data.modules.PnB.worldName
+            Hub.toast("💾 '" .. name .. "' disimpan" .. (#saved > 0 and (" (" .. table.concat(saved, ", ") .. ")") or " (bagian lama dipertahankan)") .. (sw and (" | world " .. tostring(sw)) or ""))
         else
             Hub.toast("⚠ Gagal menyimpan: " .. tostring(err))
         end
@@ -9713,6 +9798,7 @@ Hub.define("Config", {order = 4, icon = "💾", label = "Config", sub = "Simpan 
         refreshList()
     end)
 
+    refreshOptions()
     refreshList()
 end})
 
