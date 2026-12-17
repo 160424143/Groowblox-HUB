@@ -1,12 +1,11 @@
 -- =========================================================================
--- ◆ GROWBLOX HUB  -  Put & Break  •  Auto Plant  •  Auto Harvest  (1 script)
+-- ◆ GROWBLOX HUB  -  Put & Break  •  Auto Rejoin  •  Config (1 script)
 -- Game: Growblox (Place ID: 112863874972771)
 --
---  • Menu tab di sisi kiri: pilih PnB / Plant / Harvest.
+--  • Menu tab di sisi kiri: PnB / Auto Rejoin / Config.
 --  • Modul dimuat MALAS (lazy): engine & scan berat baru jalan saat tab dibuka,
 --    jadi pembukaan hub ringan dan tab yang tidak dipakai tidak membebani game.
---  • Hanya 1 modul yang boleh jalan: menekan START di modul lain otomatis
---    menghentikan modul yang sedang aktif (mencegah karakter ditarik 2 bot).
+--  • Config: simpan / muat / auto-load config + config per world otomatis.
 --  • RightShift = tampil / sembunyikan hub.
 -- =========================================================================
 
@@ -140,7 +139,7 @@ end
 function Hub.beforeStart(id: string)
     for _, oid in ipairs(Hub.order) do
         local m = Hub.modules[oid]
-        if oid ~= id and m.persistent ~= true and m.api and m.api.isRunning and m.api.stop then
+        if oid ~= id and m.api and m.api.isRunning and m.api.stop then
             local okR, running = pcall(m.api.isRunning)
             if okR and running then
                 pcall(m.api.stop)
@@ -154,10 +153,7 @@ function Hub.stopAll(quiet: boolean?)
     local n = 0
     for _, oid in ipairs(Hub.order) do
         local m = Hub.modules[oid]
-        -- Modul persistent (Auto Rejoin) tidak boleh ikut dimatikan oleh
-        -- tombol Stop All / lifecycle modul lain. Toggle pada tabnya sendiri
-        -- tetap menjadi satu-satunya kontrol ON/OFF.
-        if m.persistent ~= true and m.api and m.api.isRunning and m.api.stop then
+        if m.api and m.api.isRunning and m.api.stop then
             local okR, running = pcall(m.api.isRunning)
             if okR and running then
                 pcall(m.api.stop)
@@ -449,13 +445,132 @@ function Hub.cfg.autoloadNow()
     if ok then Hub.cfg.maybeAutoStart() end
 end
 
--- pantau status masuk-world (ringan: cek tiap 2 detik lewat PnB.isInWorld, hanya baca GUI)
--- Auto-load dijalankan ulang tiap kali pemain MASUK world (dari menu / pindah world),
--- karena hub tetap hidup saat pindah world dan posisi config berlaku per world.
+-- ---------- pengaturan hub & config per-world (terinspirasi config manager teman) ----------
+Hub.cfg.settings = {perWorld = true}
+local SETTINGS_FILE = "GrowbloxHub/settings.json"
+local WORLD_DIR = "GrowbloxHub/worlds"
+do
+    if hasFS then
+        if isfile(SETTINGS_FILE) then
+            local okS, d = pcall(function() return HttpService:JSONDecode(readfile(SETTINGS_FILE)) end)
+            if okS and type(d) == "table" and type(d.perWorld) == "boolean" then
+                Hub.cfg.settings.perWorld = d.perWorld
+            end
+        end
+    elseif type(mem.settings) == "table" and type(mem.settings.perWorld) == "boolean" then
+        Hub.cfg.settings.perWorld = mem.settings.perWorld
+    end
+end
+mem.worlds = mem.worlds or {}
+
+function Hub.cfg.saveSettings()
+    if hasFS then
+        ensureDirs()
+        pcall(function() writefile(SETTINGS_FILE, HttpService:JSONEncode(Hub.cfg.settings)) end)
+    else
+        mem.settings = {perWorld = Hub.cfg.settings.perWorld}
+    end
+end
+
+-- nama world -> HURUF BESAR + hanya A-Z0-9 (sama seperti auto rejoin teman)
+function Hub.cfg.sanitizeWorld(name: any): string
+    if type(name) ~= "string" then return "" end
+    local cleaned = string.gsub(string.upper(name), "[^A-Z0-9]", "")
+    return string.sub(cleaned, 1, 24)
+end
+
+local function ensureWorldDir()
+    if not hasFS then return end
+    ensureDirs()
+    pcall(function()
+        if not isfolder(WORLD_DIR) then makefolder(WORLD_DIR) end
+    end)
+end
+
+function Hub.cfg.loadWorld(san: string): any
+    if #san == 0 then return nil end
+    if hasFS then
+        local path = WORLD_DIR .. "/" .. san .. ".json"
+        if not isfile(path) then return nil end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+        return (ok and type(data) == "table") and data or nil
+    end
+    return mem.worlds[san]
+end
+
+function Hub.cfg.writeWorld(san: string, data: any): boolean
+    if #san == 0 then return false end
+    if hasFS then
+        ensureWorldDir()
+        local okE, json = pcall(function() return HttpService:JSONEncode(data) end)
+        if not okE then return false end
+        return (pcall(writefile, WORLD_DIR .. "/" .. san .. ".json", json))
+    end
+    mem.worlds[san] = data
+    return true
+end
+
+-- tanda tangan stabil (urutan key dipaksa) supaya perubahan terdeteksi tanpa simpan berulang
+local function stableSig(v: any): string
+    if type(v) ~= "table" then return tostring(v) end
+    local items: {{k: string, v: any}} = {}
+    for k, val in pairs(v) do table.insert(items, {k = tostring(k), v = val}) end
+    table.sort(items, function(x, y) return x.k < y.k end)
+    local parts: {string} = {}
+    for _, it in ipairs(items) do table.insert(parts, it.k .. "=" .. stableSig(it.v)) end
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+Hub.cfg.restoredFor = nil
+Hub.cfg.restoredAt = 0
+Hub.cfg.lastWorldSig = nil
+
+-- dipanggil watcher (dan siklus rejoin) tiap kali pemain masuk / pindah world
+function Hub.cfg.onWorldEntered(worldName: string?, fromRejoin: boolean?)
+    if Hub.cfg.busy then return end
+    local san = Hub.cfg.sanitizeWorld(worldName)
+    local key = (#san > 0) and san or "?"
+    -- 1) config bernama (★ auto-load)
+    pcall(Hub.cfg.autoloadNow)
+    -- 2) config per-world (lebih spesifik, menimpa)
+    Hub.cfg.lastWorldSig = nil
+    if Hub.cfg.settings.perWorld and #san > 0 then
+        local data = Hub.cfg.loadWorld(san)
+        if data then
+            Hub.cfg.busy = true
+            local okP, ok2, msg = pcall(Hub.cfg.applyData, data)
+            Hub.cfg.busy = false
+            if okP and ok2 then
+                local fresh = Hub.cfg.collect(nil)
+                Hub.cfg.lastWorldSig = stableSig(fresh.modules) -- sudah sama dengan file: jangan tulis ulang
+                Hub.toast("🌍 Config world " .. san .. " dipulihkan (" .. tostring(msg) .. ")")
+            end
+        end
+    end
+    Hub.cfg.restoredFor = key
+    Hub.cfg.restoredAt = os.clock()
+end
+
+-- simpan otomatis pengaturan ke file world saat berubah (hanya setelah restore world ini selesai)
+function Hub.cfg.autosaveTick(san: string)
+    if not Hub.cfg.settings.perWorld or #san == 0 or Hub.cfg.busy then return end
+    if Hub.cfg.restoredFor ~= san then return end
+    local fresh = Hub.cfg.collect(nil)
+    local any = false
+    for _ in pairs(fresh.modules) do any = true break end
+    if not any then return end
+    local sig = stableSig(fresh.modules)
+    if sig == Hub.cfg.lastWorldSig then return end
+    Hub.cfg.lastWorldSig = sig
+    local merged = Hub.cfg.collect(Hub.cfg.loadWorld(san)) -- bagian modul lain di file lama dipertahankan
+    Hub.cfg.writeWorld(san, merged)
+end
+
+-- pantau status masuk-world (ringan: cek tiap 2 detik lewat PnB.isInWorld, hanya baca GUI).
+-- Tiap kali pemain MASUK world (menu -> world / pindah world) config dipulihkan; selama di world
+-- perubahan pengaturan disimpan otomatis per world.
 function Hub.cfg.startWatcher(guiRoot: Instance)
     task.spawn(function()
-        local wasIn: boolean? = nil
-        local lastWorld: string? = nil
         while guiRoot.Parent do
             task.wait(2)
             local m = Hub.modules.PnB
@@ -463,1589 +578,42 @@ function Hub.cfg.startWatcher(guiRoot: Instance)
             if api and api.isInWorld then
                 local okI, r = pcall(api.isInWorld)
                 local inW = okI and r == true
-                local wName: string? = nil
-                if inW and api.worldName then
-                    local okN, n = pcall(api.worldName)
-                    if okN and type(n) == "string" and #n > 0 then wName = n end
-                end
-                local entered = false
-                if wasIn ~= nil and inW and (not wasIn or (wName ~= nil and lastWorld ~= nil and wName ~= lastWorld)) then
-                    entered = true
-                end
-                wasIn = inW
-                lastWorld = inW and wName or nil
-                if inW and (entered or Hub.cfg.autoloadPending) and Hub.cfg.getAutoload()
-                    and not Hub.cfg.busy and not Hub.cfg.scheduled then
-                    Hub.cfg.scheduled = true
-                    task.spawn(function()
-                        task.wait(2.5) -- beri waktu data world selesai dimuat
-                        local okC, stillIn = pcall(api.isInWorld)
-                        if okC and stillIn == true then
-                            pcall(Hub.cfg.autoloadNow)
-                        end
-                        Hub.cfg.scheduled = false
-                    end)
-                end
-            end
-        end
-    end)
-end
-
--- =========================================================================
--- 🔄 AUTO REJOIN (engine terintegrasi; UI berada di tab hub)
--- =========================================================================
-Hub.define("AutoRejoin", {order = 1, icon = "↻", label = "Auto Rejoin", sub = "Reconnect & restore posisi", short = "Rejoin", theme = false, persistent = true, init = function(Hub, page)
--- =========================================================================
--- 🔄 AUTO REJOIN & POSITION GUARDIAN (ULTRA PRO V1.0)
--- Game: Growblox (Place ID: 112863874972771)
--- Fitur: 
---   1. 🛡️ Bulletproof Anti-AFK (Bypass 20-Menit Roblox Idle Kick)
---   2. 💾 Persistent Pos & World Saver (Simpan ke disk & memory)
---   3. 🚪 World Kick Watchdog (Auto-warp kembali saat ditendang ke MenuGui)
---   4. ⚡ Roblox Disconnect Watchdog (Auto-reconnect via TeleportService)
---   5. 🚶 Auto Walk to Last Position (Jalan dari Door/Spawn ke koordinat terakhir)
---   6. 🤖 Auto-Resume PnB / Automation Scripts saat tiba di posisi
--- =========================================================================
-
--- 🛡️ AutoExec Safety Guard: Tunggu game siap & pastikan berada di game Growblox (Universe 10773501077)
-if not game:IsLoaded() then
-    game.Loaded:Wait()
-end
-local GROWBLOX_UNIVERSE_ID = 10773501077
-local GROWBLOX_PLACE_IDS: { [number]: boolean } = {
-    [112863874972771] = true,
-    [113448687145837] = true,
-}
-if game.GameId ~= GROWBLOX_UNIVERSE_ID and not GROWBLOX_PLACE_IDS[game.PlaceId] then
-    return
-end
-
-local set_id = (setthreadidentity or setidentity or function(_) end) :: any
-local function elevate()
-    pcall(set_id, 7)
-end
-elevate()
-
-local genv = getgenv() :: any
--- Auto Rejoin dikelola oleh lifecycle Growblox Hub.
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local TeleportService = game:GetService("TeleportService")
-local GuiService = game:GetService("GuiService")
-local CoreGui = game:GetService("CoreGui")
-local VirtualUser = game:GetService("VirtualUser")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local HttpService = game:GetService("HttpService")
-
-local lp = Players.LocalPlayer
-while not lp do
-    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
-    lp = Players.LocalPlayer
-end
-local getconns = (getconnections :: any)
-
-local function sendKeySafe(key: Enum.KeyCode, isDown: boolean)
-    elevate()
-    pcall(function()
-        VirtualInputManager:SendKeyEvent(isDown, key, false, game)
-    end)
-end
-
-local function safeGetUpvalue(fn: any, index: number): any
-    if typeof(fn) ~= "function" then return nil end
-    if islclosure and not islclosure(fn) then return nil end
-    local ok, val = pcall(debug.getupvalue, fn, index)
-    if ok then return val end
-    return nil
-end
-
--- =========================================================================
--- 🛡️ BULLETPROOF BYTENET GUARDIAN & AUTO-HEALER
--- =========================================================================
-local function createDefaultWriter()
-    return {cursor = 0, size = 256, references = {}, buff = buffer.create(256)}
-end
-
-local function healByteNet(): boolean
-    local healed = false
-    if getgc then
-        pcall(function()
-            local gcs = getgc(true)
-            if type(gcs) == "table" then
-                for _, t in ipairs(gcs) do
-                    if type(t) == "table" and type(rawget(t, "sendReliable")) == "function" and type(rawget(t, "sendUnreliable")) == "function" and type(rawget(t, "start")) == "function" then
-                        local sr = rawget(t, "sendReliable")
-                        local su = rawget(t, "sendUnreliable")
-
-                        local ok1, u1 = pcall(debug.getupvalue, sr, 1)
-                        if ok1 and (u1 == nil or type(u1) ~= "table" or rawget(u1, "cursor") == nil) then
-                            pcall(debug.setupvalue, sr, 1, createDefaultWriter())
-                            healed = true
-                        end
-
-                        local ok2, u2 = pcall(debug.getupvalue, su, 1)
-                        if ok2 and (u2 == nil or type(u2) ~= "table" or rawget(u2, "cursor") == nil) then
-                            pcall(debug.setupvalue, su, 1, createDefaultWriter())
-                            healed = true
-                        end
-
-                        if not rawget(t, "__pnb_guard_installed") then
-                            rawset(t, "__pnb_guard_installed", true)
-                            local origSR = sr
-                            local origSU = su
-
-                            t.sendReliable = function(a1, a2, a3)
-                                local okCall, _ = pcall(origSR, a1, a2, a3)
-                                if not okCall then
-                                    local okU, curU = pcall(debug.getupvalue, origSR, 1)
-                                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
-                                        pcall(debug.setupvalue, origSR, 1, createDefaultWriter())
-                                    end
-                                end
-                                return okCall
-                            end
-
-                            t.sendUnreliable = function(a1, a2, a3)
-                                local okCall, _ = pcall(origSU, a1, a2, a3)
-                                if not okCall then
-                                    local okU, curU = pcall(debug.getupvalue, origSU, 1)
-                                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
-                                        pcall(debug.setupvalue, origSU, 1, createDefaultWriter())
-                                    end
-                                end
-                                return okCall
-                            end
-                        end
-                        break
-                    end
-                end
-            end
-        end)
-    end
-    return healed
-end
-
-healByteNet()
-
--- =========================================================================
--- 💾 PERSISTENT CONFIG & POSITION STORAGE (Disk + Memory)
--- =========================================================================
-local LEGACY_CONFIG_FILE = "growblox_last_pos.json"
-local safePlayerName = string.gsub((lp and lp.Name) or "default", "[^%w_%-]", "")
-if #safePlayerName == 0 then safePlayerName = "default" end
-local CONFIG_FILE = "growblox_last_pos_" .. safePlayerName .. ".json"
-
-local state = {
-    enabled = true,
-    antiAFK = true,
-    autoResumePnB = true,
-    autoResumeClaim = true,
-    autoStartCollectScript = false,
-    pinnedPos = false,
-    saveToDisk = true,
-    currentWorld = "",
-    targetWorld = "",
-    lastX = 0,
-    lastY = 0,
-    isRejoining = false,
-    isWalking = false,
-    rejoinCount = 0,
-    outsideSeconds = 0,
-    statusText = "Memantau World",
-    lastRejoinAt = 0,
-    serverTeleportingUntil = 0,
-    warpInFlight = false,
-    warpInFlightStartedAt = 0,
-    lastSavedAt = 0,
-    lastSavedTarget = "",
-    connections = {} :: { RBXScriptConnection },
-    watchdogThread = nil :: any,
-    afkThread = nil :: any,
-}
-
-local function saveConfigToDisk()
-    if not state.saveToDisk then return end
-    elevate()
-    pcall(function()
-        if writefile then
-            local data = {
-                targetWorld = state.targetWorld,
-                lastX = state.lastX,
-                lastY = state.lastY,
-                autoResumePnB = state.autoResumePnB,
-                autoResumeClaim = state.autoResumeClaim,
-                autoStartCollectScript = state.autoStartCollectScript,
-                pinnedPos = state.pinnedPos,
-                antiAFK = state.antiAFK,
-                rejoinCount = state.rejoinCount,
-                savedAt = os.time(),
-            }
-            writefile(CONFIG_FILE, HttpService:JSONEncode(data))
-        end
-    end)
-end
-
-local function loadConfigFromDisk()
-    elevate()
-    pcall(function()
-        if isfile and readfile then
-            local pathToRead: string? = nil
-            if isfile(CONFIG_FILE) then
-                pathToRead = CONFIG_FILE
-            elseif isfile(LEGACY_CONFIG_FILE) then
-                pathToRead = LEGACY_CONFIG_FILE
-            end
-            if not pathToRead then return end
-            local raw = readfile(pathToRead)
-            local data = HttpService:JSONDecode(raw)
-            if data and type(data) == "table" then
-                if data.targetWorld and #data.targetWorld > 0 then
-                    state.targetWorld = data.targetWorld
-                end
-                if type(data.lastX) == "number" then state.lastX = math.floor(data.lastX) end
-                if type(data.lastY) == "number" then state.lastY = math.floor(data.lastY) end
-                if data.autoResumePnB ~= nil then state.autoResumePnB = data.autoResumePnB end
-                if data.autoResumeClaim ~= nil then state.autoResumeClaim = data.autoResumeClaim end
-                if data.autoStartCollectScript ~= nil then state.autoStartCollectScript = data.autoStartCollectScript end
-                if data.pinnedPos ~= nil then state.pinnedPos = data.pinnedPos end
-                if data.antiAFK ~= nil then state.antiAFK = data.antiAFK end
-                if type(data.rejoinCount) == "number" then state.rejoinCount = data.rejoinCount end
-            end
-        end
-    end)
-end
-loadConfigFromDisk()
-
--- Sinkronkan dengan genv PnB jika sudah ada
-if genv.PnB_SavedWorld and #genv.PnB_SavedWorld > 0 and (not state.targetWorld or #state.targetWorld == 0) then
-    state.targetWorld = genv.PnB_SavedWorld
-end
-if not state.pinnedPos then
-    if genv.PnB_State and genv.PnB_State.standPos and state.lastX == 0 and state.lastY == 0 then
-        state.lastX = genv.PnB_State.standPos.x
-        state.lastY = genv.PnB_State.standPos.y
-    elseif genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and state.lastX == 0 and state.lastY == 0 then
-        state.lastX = genv.AutoBreakCustom.StandPos.x
-        state.lastY = genv.AutoBreakCustom.StandPos.y
-    end
-end
-
--- =========================================================================
--- 🛡️ BULLETPROOF ANTI-AFK ENGINE (Bypass 20-Minute Idle Kick)
--- =========================================================================
--- 1. Nonaktifkan semua koneksi internal Roblox pada event Idled
-local function disableRobloxIdled()
-    elevate()
-    pcall(function()
-        local player = lp or Players.LocalPlayer or Players:GetPlayers()[1]
-        if player and player.Idled and getconns then
-            for _, conn in ipairs(getconns(player.Idled)) do
-                if conn.Disable then
-                    conn:Disable()
-                elseif conn.Disconnect then
-                    conn:Disconnect()
-                end
-            end
-        end
-    end)
-end
-disableRobloxIdled()
-
--- Hook event Idled jika Roblox menambahkan listener baru
-pcall(function()
-    local player = lp or Players.LocalPlayer or Players:GetPlayers()[1]
-    if player and player.Idled then
-        player.Idled:Connect(function()
-            elevate()
-            disableRobloxIdled()
-            pcall(function()
-                VirtualUser:CaptureController()
-                local cam = workspace.CurrentCamera
-                local cf = cam and cam.CFrame or CFrame.new()
-                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-                task.wait(0.04)
-                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-            end)
-        end)
-    end
-end)
-
--- 2. Heartbeat Anti-AFK Aktif: Simulasi input berkala setiap 15 detik
-state.afkThread = task.spawn(function()
-    while true do
-        task.wait(15)
-        if state.antiAFK then
-            elevate()
-            disableRobloxIdled()
-            pcall(function()
-                VirtualUser:CaptureController()
-                local cam = workspace.CurrentCamera
-                local cf = cam and cam.CFrame or CFrame.new()
-                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-                task.wait(0.03)
-                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-            end)
-            pcall(function()
-                VirtualInputManager:SendMouseMoveEvent(0, 0, game)
-            end)
-            -- Micro-twitch hanya saat bot sedang idle / tidak rejoining
-            if not state.isRejoining and not state.isWalking then
-                local pnbState = genv.PnB_State
-                if not pnbState or (not pnbState.autoPnB and not pnbState.isRelocating) then
-                    pcall(function()
-                        sendKeySafe(Enum.KeyCode.D, true)
-                        task.wait(0.02)
-                        sendKeySafe(Enum.KeyCode.D, false)
-                        task.wait(0.01)
-                        sendKeySafe(Enum.KeyCode.A, true)
-                        task.wait(0.02)
-                        sendKeySafe(Enum.KeyCode.A, false)
-                    end)
-                end
-            end
-        end
-    end
-end)
-
--- =========================================================================
--- ⚡ ROBLOX DISCONNECT WATCHDOG (TeleportService Auto-Reconnect)
--- =========================================================================
-local function setupRobloxErrorPromptWatchdog()
-    elevate()
-    local teleporting = false
-    pcall(function()
-        local function isRealDisconnect(): boolean
-            local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
-            local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
-            if overlay and overlay:FindFirstChild("ErrorPrompt") then
-                return true
-            end
-            local okCode, errCode = pcall(function() return GuiService:GetErrorCode() end)
-            if okCode and errCode ~= nil and errCode ~= Enum.ConnectionError.OK then
-                return true
-            end
-            return false
-        end
-
-        local function onDisconnected(fromErrorPrompt: boolean)
-            -- Jangan ganggu teleport antar-server yang dipicu oleh Growblox enterWorld(tp=true)!
-            if os.clock() < state.serverTeleportingUntil then
-                if not fromErrorPrompt then
-                    return
-                end
-                task.spawn(function()
-                    elevate()
-                    while os.clock() < state.serverTeleportingUntil do
-                        task.wait(0.5)
-                    end
-                    if isRealDisconnect() then
-                        onDisconnected(true)
-                    end
-                end)
-                return
-            end
-            if teleporting then return end
-            teleporting = true
-            task.spawn(function()
-                elevate()
-                if not fromErrorPrompt then
-                    task.wait(2.5)
-                    if os.clock() < state.serverTeleportingUntil or not isRealDisconnect() then
-                        teleporting = false
-                        return
-                    end
-                end
-                saveConfigToDisk()
-                print("[AutoRejoin] Roblox Disconnect terdeteksi! Menyimpan posisi & mencoba reconnect...")
-                task.wait(1.5)
-                local ok, err = pcall(function()
-                    TeleportService:Teleport(game.PlaceId, lp)
-                end)
-                if not ok then
-                    warn("[AutoRejoin] Teleport gagal: " .. tostring(err))
-                    task.delay(4.0, function() teleporting = false end)
-                end
-            end)
-        end
-
-        -- Pantau CoreGui promptOverlay
-        local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
-        if promptGui then
-            local overlay = promptGui:FindFirstChild("promptOverlay")
-            if overlay then
-                table.insert(state.connections, overlay.ChildAdded:Connect(function(child)
-                    if child.Name == "ErrorPrompt" then
-                        onDisconnected(true)
-                    end
-                end))
-                if overlay:FindFirstChild("ErrorPrompt") then
-                    onDisconnected(true)
-                end
-            end
-        end
-
-        -- Pantau GuiService ErrorMessageChanged
-        table.insert(state.connections, GuiService.ErrorMessageChanged:Connect(function(msg)
-            if msg and #msg > 0 then
-                onDisconnected(false)
-            end
-        end))
-
-        -- Jika teleport Growblox (tp=true) gagal, langsung buka kunci retry agar tidak menunggu 20s di WorldPicker
-        table.insert(state.connections, TeleportService.TeleportInitFailed:Connect(function(_, tpResult, errMsg)
-            warn(string.format("[AutoRejoin] TeleportInitFailed (%s): %s", tostring(tpResult), tostring(errMsg)))
-            state.serverTeleportingUntil = 0
-            teleporting = false
-        end))
-    end)
-end
-pcall(setupRobloxErrorPromptWatchdog)
-
--- =========================================================================
--- 🌍 GROWBLOX ENGINE RESOLVER & NAVIGATION
--- =========================================================================
-local World: any = nil
-local App: any = nil
-local MenuUI: any = nil
-local lastGcScan = 0
-
-local function resolveMenuUI(): any
-    if App and type(App) == "table" and type(App.menuUI) == "table" then
-        MenuUI = App.menuUI
-        return MenuUI
-    end
-    if MenuUI and type(MenuUI) == "table" and (MenuUI.layers or MenuUI.enter) then
-        return MenuUI
-    end
-    if type(filtergc) == "function" then
-        local okM, foundMenu = pcall(filtergc :: any, "table", { Keys = { "layers", "openPicker", "enter" } }, true)
-        if okM and type(foundMenu) == "table" then
-            MenuUI = foundMenu
-            return MenuUI
-        end
-    end
-    return nil
-end
-
-local function resolveAppContext(): any
-    if App and type(App) == "table" and (App.inv or App.Items or App.world or App.enterWorld) then
-        return App
-    end
-    if type(filtergc) == "function" then
-        local okF, foundApp = pcall(filtergc :: any, "table", { Keys = { "world", "enterWorld" } }, true)
-        if okF and type(foundApp) == "table" then
-            App = foundApp
-            return App
-        end
-    end
-    local probeFns: { any } = {}
-    if World then
-        probeFns = {
-            World.enter,
-            World.backpackNow,
-            World.takeDrop,
-            World.drawWeather,
-            World.spliceSeed,
-            World.displayPut,
-            World.goTo,
-        }
-    end
-    local mUI = MenuUI or resolveMenuUI()
-    if mUI and type(mUI.enter) == "function" then
-        table.insert(probeFns, mUI.enter)
-    end
-    for _, fn in ipairs(probeFns) do
-        if type(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-            for i = 1, 10 do
-                local u = safeGetUpvalue(fn, i)
-                if type(u) == "table" and (u.inv or u.Items or u.world or u.enterWorld) then
-                    App = u
-                    return App
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function findWorldFromAnySource(): any
-    if World and type(World) == "table" and (rawget(World, "goTo") or rawget(World, "enter")) then
-        return World
-    end
-    local app = resolveAppContext()
-    if app and type(app.world) == "table" then
-        World = app.world
-        return World
-    end
-    if type(filtergc) == "function" then
-        local okF, foundW = pcall(filtergc :: any, "table", { Keys = { "goTo", "touchBlocks" } }, true)
-        if okF and type(foundW) == "table" then
-            World = foundW
-            return World
-        end
-    end
-    if getconnections and RunService then
-        local ok, rConns = pcall(getconnections, RunService.RenderStepped)
-        if ok and rConns then
-            for _, c in ipairs(rConns) do
-                local fn = c.Function
-                if fn and typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                    local okInfo, info = pcall(debug.getinfo, fn)
-                    local nups = (okInfo and info and info.nups) or 0
-                    for i = 1, nups do
-                        local up = safeGetUpvalue(fn, i)
-                        if type(up) == "table" and rawget(up, "goTo") and (rawget(up, "touchBlocks") or rawget(up, "enter") or (rawget(up, "fg") and rawget(up, "bg"))) then
-                            World = up
-                            return World
-                        end
-                    end
-                end
-            end
-        end
-    end
-    -- Fallback paling akhir (di-throttle agar tidak pernah lag)
-    if getgc and (os.clock() - lastGcScan) >= 15 then
-        lastGcScan = os.clock()
-        local ok, gcList = pcall(getgc :: any, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" and rawget(v, "goTo") and rawget(v, "touchBlocks") then
-                    World = v
-                    return World
-                end
-            end
-        end
-    end
-    return nil
-end
-
-World = findWorldFromAnySource()
-
-local currentWorldFn: any = nil
-local enterWorldFn: any = nil
-local menuEnterFn: any = nil
-local warpFn: any = nil
-local lastFnScan = 0
-
-local function resolveWorldNavFunctions()
-    local app = resolveAppContext()
-    if app then
-        if type(app.enterWorld) == "function" and not enterWorldFn then
-            enterWorldFn = app.enterWorld
-        elseif app.world and type(app.world.enter) == "function" and not enterWorldFn then
-            enterWorldFn = app.world.enter
-        end
-        if app.menuUI and type(app.menuUI.enter) == "function" and not menuEnterFn then
-            menuEnterFn = app.menuUI.enter
-        end
-    end
-    local mUI = resolveMenuUI()
-    if mUI and type(mUI.enter) == "function" and not menuEnterFn then
-        menuEnterFn = mUI.enter
-    end
-    if currentWorldFn and enterWorldFn and menuEnterFn then return end
-
-    if type(filtergc) == "function" then
-        if not enterWorldFn then
-            local okE, fnE = pcall(filtergc :: any, "function", { Name = "enterWorld" }, true)
-            if okE and type(fnE) == "function" then enterWorldFn = fnE end
-        end
-        if not currentWorldFn then
-            local okC, fnC = pcall(filtergc :: any, "function", { Name = "currentWorld" }, true)
-            if okC and type(fnC) == "function" then currentWorldFn = fnC end
-        end
-        if currentWorldFn and enterWorldFn and menuEnterFn then return end
-    end
-
-    if getgc and (os.clock() - lastFnScan) >= 10 then
-        lastFnScan = os.clock()
-        local ok, objs = pcall(getgc :: any, false)
-        if ok and type(objs) == "table" then
-            for _, fn in ipairs(objs) do
-                if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                    local okI, info = pcall(debug.getinfo, fn)
-                    local name = okI and info and info.name
-                    if name == "currentWorld" and not currentWorldFn then currentWorldFn = fn end
-                    if name == "enterWorld" and not enterWorldFn then enterWorldFn = fn end
-                    if name == "warp" and not warpFn then warpFn = fn end
-                end
-                if currentWorldFn and enterWorldFn and warpFn then break end
-            end
-        end
-    end
-end
-pcall(resolveWorldNavFunctions)
-
-local function sanitizeWorldName(name: string?): string
-    if not name or type(name) ~= "string" then return "" end
-    local cleaned = string.gsub(string.upper(name), "[^A-Z0-9]", "")
-    return string.sub(cleaned, 1, 24)
-end
-
-local function isMenuPickerVisible(): boolean
-    local mUI = resolveMenuUI()
-    if mUI and type(mUI.layers) == "table" then
-        local wpLayer = mUI.layers.WorldPicker
-        if wpLayer and wpLayer:IsA("GuiObject") and wpLayer.Visible == true then
-            return true
-        end
-        local mLayer = mUI.layers.Menu
-        if mLayer and mLayer:IsA("GuiObject") and mLayer.Visible == true then
-            return true
-        end
-    end
-    local pGui = lp:FindFirstChild("PlayerGui")
-    if not pGui then return false end
-    local mGui = pGui:FindFirstChild("MenuGui")
-    if not mGui or (mGui :: any).Enabled ~= true then return false end
-    local mFrame = mGui:FindFirstChild("Menu")
-    if mFrame and mFrame:IsA("GuiObject") and mFrame.Visible == true then
-        return true
-    end
-    local wpFrame = mGui:FindFirstChild("WorldPicker")
-    if wpFrame and wpFrame:IsA("GuiObject") and wpFrame.Visible == true then
-        return true
-    end
-    return false
-end
-
-local function closeMenuOverlays()
-    local pGui = lp:FindFirstChild("PlayerGui")
-    local mGui = pGui and pGui:FindFirstChild("MenuGui")
-    if mGui then
-        for _, layerName in ipairs({"WorldPicker", "Menu", "Options", "Gazette", "Notice", "Warning"}) do
-            local frame = mGui:FindFirstChild(layerName)
-            if frame and frame:IsA("GuiObject") and frame.Visible then
-                frame.Visible = false
-            end
-        end
-    end
-    local mUI = resolveMenuUI()
-    if mUI and type(mUI.layers) == "table" then
-        for _, layerName in ipairs({"WorldPicker", "Menu", "Options", "Gazette", "Notice", "Warning"}) do
-            local layerObj = mUI.layers[layerName]
-            if layerObj and layerObj:IsA("GuiObject") and layerObj.Visible then
-                layerObj.Visible = false
-            end
-        end
-    end
-    if mUI and type(mUI.enterFailed) == "function" then
-        pcall(mUI.enterFailed, "")
-    end
-    if mUI and type(mUI.closeDialogs) == "function" then
-        pcall(mUI.closeDialogs)
-    end
-    local app = resolveAppContext()
-    if app then
-        if app.invUI and app.invUI.screen then
-            pcall(function() app.invUI.screen.Enabled = true end)
-        end
-        if app.chat and type(app.chat.setShown) == "function" then
-            pcall(app.chat.setShown, true)
-        end
-        if app.mobile and type(app.mobile.setShown) == "function" then
-            pcall(app.mobile.setShown, true)
-        end
-    end
-end
-
-local function isPlayerInWorld(): boolean
-    local app = resolveAppContext()
-    if app and app.exiting ~= nil then
-        return false
-    end
-
-    if isMenuPickerVisible() then
-        return false
-    end
-
-    if app and app.world and type(app.world.name) == "string" then
-        return #app.world.name > 0
-    end
-
-    local w = findWorldFromAnySource()
-    if w and type(w.name) == "string" then
-        return #w.name > 0
-    end
-
-    if currentWorldFn then
-        local ok, wName = pcall(function() return currentWorldFn() end)
-        if ok and type(wName) == "string" then
-            return #wName > 0
-        end
-    end
-
-    return false
-end
-
-local function getCurrentWorldName(): string?
-    local app = resolveAppContext()
-    if app and app.world and type(app.world.name) == "string" and #app.world.name > 0 then
-        return app.world.name
-    end
-    local w = World or findWorldFromAnySource()
-    if w and type(w.name) == "string" and #w.name > 0 then return w.name end
-    resolveWorldNavFunctions()
-    if currentWorldFn then
-        local ok, wName = pcall(function() return currentWorldFn() end)
-        if ok and type(wName) == "string" and #wName > 0 then return wName end
-    end
-    return nil
-end
-
-local function getLivePos(): (number, number)
-    local app = resolveAppContext()
-    if app and type(app.px) == "number" and type(app.py) == "number" then
-        return app.px, app.py
-    end
-    if World and World.goTo then
-        local ok, v = pcall(safeGetUpvalue, World.goTo, 1)
-        if ok and type(v) == "table" and type(rawget(v, "px")) == "number" and type(rawget(v, "py")) == "number" then
-            return rawget(v, "px") :: number, rawget(v, "py") :: number
-        end
-    end
-    local char = lp and lp.Character
-    local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
-    if hrp then
-        return hrp.Position.X / 4, hrp.Position.Y / 4
-    end
-    return state.lastX + 0.50, state.lastY + 0.50
-end
-
-local function fireGuiButton(btn: GuiButton)
-    pcall(function()
-        if type(firesignal) == "function" then
-            firesignal(btn.MouseButton1Click)
-            firesignal(btn.Activated)
-        end
-    end)
-    if type(getconnections) == "function" then
-        for _, sig in ipairs({btn.MouseButton1Click, btn.Activated}) do
-            local ok, conns = pcall(getconnections, sig)
-            if ok and type(conns) == "table" then
-                for _, conn in ipairs(conns) do
-                    pcall(function() conn:Fire() end)
-                end
-            end
-        end
-    end
-end
-
-local function tryWorldPickerUI(cleanTarget: string): boolean
-    local triggered = false
-    pcall(function()
-        local pGui = lp:FindFirstChild("PlayerGui")
-        local mGui = pGui and pGui:FindFirstChild("MenuGui")
-        if not mGui then return end
-
-        -- Tutup Gazette / Notice / Options yang mungkin menutupi WorldPicker saat masuk lobby
-        for _, overlayName in ipairs({"Gazette", "Notice", "Warning", "Options", "Menu"}) do
-            local ov = mGui:FindFirstChild(overlayName)
-            if ov and ov:IsA("GuiObject") and ov.Visible then
-                ov.Visible = false
-            end
-        end
-
-        local mUI = resolveMenuUI()
-        if mUI and type(mUI.enterFailed) == "function" then
-            -- Reset debounce lock (u572) jika sebelumnya tersangkut saat teleport/gagal
-            pcall(mUI.enterFailed, "")
-        end
-
-        local wp = mGui:FindFirstChild("WorldPicker")
-        if not wp or not wp:IsA("GuiObject") or not wp.Visible then return end
-
-        local box: TextBox? = nil
-        local wnFrame = wp:FindFirstChild("WorldName", true)
-        if wnFrame then
-            box = wnFrame:IsA("TextBox") and wnFrame or wnFrame:FindFirstChildWhichIsA("TextBox", true)
-        end
-        if not box then
-            for _, desc in ipairs(wp:GetDescendants()) do
-                if desc:IsA("TextBox") and desc.Visible then
-                    box = desc
-                    break
-                end
-            end
-        end
-        if not (box and box:IsA("TextBox")) then return end
-
-        box.Text = cleanTarget
-        task.wait(0.05)
-
-        -- Cari tombol "Enter World" (skala UI memakai UIScale, jadi jangan pakai filter AbsoluteSize > 300!)
-        local area = wp:FindFirstChild("Area") or wp
-        local activeFrame = area:FindFirstChild("active")
-        local mineFrame = area:FindFirstChild("mine")
-        local recentFrame = area:FindFirstChild("recent")
-        local enterBtn: GuiButton? = nil
-        local bestScore = -1
-        for _, desc in ipairs(area:GetDescendants()) do
-            if desc:IsA("TextButton") and desc.Visible then
-                if (activeFrame and desc:IsDescendantOf(activeFrame))
-                    or (mineFrame and desc:IsDescendantOf(mineFrame))
-                    or (recentFrame and desc:IsDescendantOf(recentFrame)) then
-                    continue
-                end
-                local holder = desc.Parent
-                local holderX = (holder and holder:IsA("GuiObject")) and holder.Size.X.Offset or 0
-                local isHomeBtn = holder and holder:IsA("GuiObject") and holder.AnchorPoint.X < 0.6 and holderX > 0 and holderX < 200
-                if not isHomeBtn then
-                    local score = desc.AbsoluteSize.X * desc.AbsoluteSize.Y + desc.AbsolutePosition.X
-                    if holder and holder:IsA("GuiObject") and holder.AnchorPoint.X >= 0.9 and holder.AnchorPoint.Y >= 0.9 then
-                        score = score + 1000000
-                    end
-                    if desc.Size.X.Offset >= 300 or holderX >= 300 then
-                        score = score + 500000
-                    end
-                    if score > bestScore then
-                        bestScore = score
-                        enterBtn = desc
-                    end
-                end
-            end
-        end
-
-        if enterBtn then
-            fireGuiButton(enterBtn)
-            triggered = true
-        else
-            pcall(function()
-                if type(firesignal) == "function" then
-                    firesignal(box.FocusLost, true)
-                    triggered = true
-                end
-            end)
-            if type(getconnections) == "function" then
-                local okF, conns = pcall(getconnections, box.FocusLost)
-                if okF and type(conns) == "table" then
-                    for _, conn in ipairs(conns) do
-                        pcall(function() conn:Fire(true) end)
-                        triggered = true
-                    end
-                end
-            end
-            if not triggered then
-                pcall(function()
-                    box:CaptureFocus()
-                    sendKeySafe(Enum.KeyCode.Return, true)
-                    task.wait(0.04)
-                    sendKeySafe(Enum.KeyCode.Return, false)
-                    triggered = true
-                end)
-            end
-        end
-    end)
-    return triggered
-end
-
-local function attemptWarpWorld(targetWorld: string?)
-    local cleanTarget = sanitizeWorldName(targetWorld)
-    if #cleanTarget == 0 then return end
-    if os.clock() < state.serverTeleportingUntil then
-        return
-    end
-    if state.warpInFlight and (os.clock() - state.warpInFlightStartedAt) < 12.0 then
-        return
-    end
-
-    state.warpInFlight = true
-    state.warpInFlightStartedAt = os.clock()
-
-    task.spawn(function()
-        elevate()
-        local okTry, errTry = pcall(function()
-            World = findWorldFromAnySource()
-            local app = resolveAppContext()
-            local mUI = resolveMenuUI()
-            resolveWorldNavFunctions()
-
-            local w = World
-            local inMenu = isMenuPickerVisible()
-            local directEnter = (app and app.enterWorld) or (app and app.world and app.world.enter) or (w and w.enter) or enterWorldFn
-
-            -- Layer 1: Panggil SATU metode enter resmi tanpa spam ganda saat InvokeServer berjalan
-            local triedDirect = false
-            local directFailedError = false
-            if type(directEnter) == "function" then
-                triedDirect = true
-                local okCall, okEnter, errMsg, isTeleport = pcall(directEnter, cleanTarget)
-                if okCall then
-                    print(string.format("[AutoRejoin] enterWorld(%s) -> ok=%s msg=%s tp=%s",
-                        cleanTarget, tostring(okEnter), tostring(errMsg), tostring(isTeleport)))
-                    if isTeleport == true then
-                        state.serverTeleportingUntil = os.clock() + 20
-                        state.statusText = "Teleport server -> " .. cleanTarget
-                        return
-                    elseif okEnter == true then
-                        pcall(closeMenuOverlays)
-                        return
-                    else
-                        state.statusText = tostring(errMsg or ("Gagal masuk " .. cleanTarget))
-                        -- Jika gagal saat di WorldPicker (mis. bukan error jaringan), jangan langsung double-call remote dalam 1 siklus;
-                        -- hanya fallthrough UI jika remote error / bukan respons penolakan normal
-                        if type(errMsg) == "string" and string.find(string.lower(errMsg), "couldn't reach") then
-                            return
-                        end
-                    end
+                if not inW then
+                    Hub.cfg.restoredFor = nil
                 else
-                    directFailedError = true
-                    warn("[AutoRejoin] Error enterWorld: " .. tostring(okEnter))
+                    local wName: string? = nil
+                    if api.worldName then
+                        local okN, n = pcall(api.worldName)
+                        if okN and type(n) == "string" and #n > 0 then wName = n end
+                    end
+                    local san = Hub.cfg.sanitizeWorld(wName)
+                    local key = (#san > 0) and san or "?"
+                    local rejoining = false
+                    local rj = Hub.modules.Rejoin
+                    if rj and rj.api and rj.api.isRunning then
+                        local okR, rr = pcall(rj.api.isRunning)
+                        rejoining = okR and rr == true
+                    end
+                    local needRestore = (Hub.cfg.restoredFor ~= key) or Hub.cfg.autoloadPending
+                    if needRestore and not Hub.cfg.busy and not Hub.cfg.scheduled and not rejoining then
+                        Hub.cfg.scheduled = true
+                        task.spawn(function()
+                            task.wait(2.5) -- beri waktu data world selesai dimuat
+                            local okC, stillIn = pcall(api.isInWorld)
+                            if okC and stillIn == true then
+                                pcall(Hub.cfg.onWorldEntered, wName, false)
+                            end
+                            Hub.cfg.scheduled = false
+                        end)
+                    elseif Hub.cfg.restoredFor == key and #san > 0 then
+                        pcall(Hub.cfg.autosaveTick, san)
+                    end
                 end
             end
-
-            -- Layer 2 & Layer 4: Saat berada di WorldPicker (MenuGui), gunakan menuUI.enter (setelah reset u572) atau klik tombol UI
-            if inMenu or isMenuPickerVisible() then
-                local menuEnter = (mUI and mUI.enter) or menuEnterFn
-                if type(menuEnter) == "function" and (not triedDirect or directFailedError) then
-                    if mUI and type(mUI.enterFailed) == "function" then
-                        pcall(mUI.enterFailed, "")
-                    end
-                    local okM, errM = pcall(menuEnter, cleanTarget)
-                    if not okM then
-                        warn("[AutoRejoin] Error menuUI.enter: " .. tostring(errM))
-                    end
-                    task.wait(0.25)
-                end
-                if isMenuPickerVisible() and (not triedDirect or directFailedError) then
-                    if tryWorldPickerUI(cleanTarget) then
-                        print("[AutoRejoin] Mengirim masuk world lewat UI WorldPicker -> " .. cleanTarget)
-                    end
-                end
-                return
-            end
-
-            -- Layer 3: Fallback /warp hanya jika saat ini masih berada di dalam world lain
-            if isPlayerInWorld() then
-                if w and type(w.warp) == "function" then
-                    pcall(w.warp, cleanTarget)
-                elseif type(warpFn) == "function" then
-                    pcall(warpFn, cleanTarget)
-                end
-                pcall(function()
-                    local tcs = game:GetService("TextChatService")
-                    if tcs and tcs.TextChannels and tcs.TextChannels:FindFirstChild("RBXGeneral") then
-                        (tcs.TextChannels.RBXGeneral :: any):SendAsync("/warp " .. cleanTarget)
-                    end
-                end)
-            end
-        end)
-        if not okTry then
-            warn("[AutoRejoin] Error attemptWarpWorld: " .. tostring(errTry))
         end
-        state.warpInFlight = false
     end)
 end
-
-local function walkToTile(targetX: number, targetY: number?, timeoutSec: number?): boolean
-    local maxTime = os.clock() + (timeoutSec or 12.0)
-    local targetSafeX = targetX + 0.50
-    state.isWalking = true
-    elevate()
-
-    while os.clock() < maxTime and (state.enabled or state.isRejoining) and isPlayerInWorld() do
-        local curX, curY = getLivePos()
-        local diffX = targetSafeX - curX
-        local curTileY = math.floor(curY)
-
-        -- Lompat HANYA jika target berada di platform lebih tinggi (targetY < curTileY)
-        if targetY and (curTileY > targetY) then
-            sendKeySafe(Enum.KeyCode.W, true)
-            task.wait(0.18)
-            sendKeySafe(Enum.KeyCode.W, false)
-        end
-
-        local isArrivedY = true
-        if targetY then
-            isArrivedY = (math.abs(curTileY - targetY) <= 1)
-        end
-
-        if math.abs(diffX) <= 0.35 and isArrivedY then
-            sendKeySafe(Enum.KeyCode.A, false)
-            sendKeySafe(Enum.KeyCode.D, false)
-            state.isWalking = false
-            return true
-        end
-
-        local moveKey = (diffX > 0) and Enum.KeyCode.D or Enum.KeyCode.A
-        local stopKey = (diffX > 0) and Enum.KeyCode.A or Enum.KeyCode.D
-        sendKeySafe(stopKey, false)
-        sendKeySafe(moveKey, true)
-
-        task.wait(0.02)
-    end
-
-    sendKeySafe(Enum.KeyCode.A, false)
-    sendKeySafe(Enum.KeyCode.D, false)
-    state.isWalking = false
-    local finalX, _ = getLivePos()
-    return math.abs(targetSafeX - finalX) <= 0.45
-end
-
--- =========================================================================
--- 🤖 AUTO START ENGINE (PnB + Auto Claim + Auto Collect GUI)
--- =========================================================================
-local updateStatusUI: any = nil
-local updateTargetUI: any = nil
-
-local function releaseMovementKeys()
-    sendKeySafe(Enum.KeyCode.A, false)
-    sendKeySafe(Enum.KeyCode.D, false)
-    sendKeySafe(Enum.KeyCode.W, false)
-    sendKeySafe(Enum.KeyCode.S, false)
-    sendKeySafe(Enum.KeyCode.Space, false)
-end
-
-local function hasLiveEnginePos(): boolean
-    local app = resolveAppContext()
-    if app and type(app.px) == "number" and type(app.py) == "number" then
-        return true
-    end
-    if World and World.goTo then
-        local ok, v = pcall(safeGetUpvalue, World.goTo, 1)
-        if ok and type(v) == "table" and type(rawget(v, "px")) == "number" and type(rawget(v, "py")) == "number" then
-            return true
-        end
-    end
-    local char = lp and lp.Character
-    local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
-    return hrp ~= nil
-end
-
-local function resolveTargetDestination(): (number, number)
-    if state.pinnedPos and state.lastX > 0 and state.lastY > 0 then
-        return state.lastX, state.lastY
-    end
-    local pnbState = genv.PnB_State or shared.PnB_State
-    if pnbState and pnbState.standPos and type(pnbState.standPos.x) == "number" and type(pnbState.standPos.y) == "number" then
-        return math.floor(pnbState.standPos.x), math.floor(pnbState.standPos.y)
-    end
-    if genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and type(genv.AutoBreakCustom.StandPos.x) == "number" then
-        return math.floor(genv.AutoBreakCustom.StandPos.x), math.floor(genv.AutoBreakCustom.StandPos.y)
-    end
-    return state.lastX, state.lastY
-end
-
-local function findAutoCollectStartButton(): TextButton?
-    local roots: { Instance } = {}
-    local pGui = lp:FindFirstChild("PlayerGui")
-    if pGui then table.insert(roots, pGui) end
-    table.insert(roots, CoreGui)
-    if type(gethui) == "function" then
-        local okH, hg = pcall(gethui)
-        if okH and hg then table.insert(roots, hg) end
-    end
-
-    for _, root in ipairs(roots) do
-        local acGui = root:FindFirstChild("AutoCollectGUI")
-        if acGui then
-            for _, desc in ipairs(acGui:GetDescendants()) do
-                if desc:IsA("TextButton") and string.find(string.upper(desc.Text), "AUTO COLLECT") then
-                    return desc
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function setAutoCollectRunning(shouldRun: boolean): boolean
-    local ac = genv.AutoCollect
-    if shouldRun then
-        if ac and type(ac.Start) == "function" then
-            local ok = pcall(ac.Start)
-            if ok then return true end
-        end
-        local btn = findAutoCollectStartButton()
-        if not btn then return false end
-        if ac and ac.Status == "START" then
-            -- Restart agar worker memakai data world terbaru setelah rejoin
-            fireGuiButton(btn)
-            task.wait(0.25)
-        end
-        if not ac or ac.Status ~= "START" then
-            fireGuiButton(btn)
-            task.wait(0.15)
-        end
-        return (genv.AutoCollect and genv.AutoCollect.Status == "START") or false
-    else
-        if ac and type(ac.Stop) == "function" then
-            local ok = pcall(ac.Stop)
-            if ok then return true end
-        end
-        if ac and ac.Status == "START" then
-            local btn = findAutoCollectStartButton()
-            if btn then
-                fireGuiButton(btn)
-                task.wait(0.15)
-            end
-            if genv.AutoCollect then
-                genv.AutoCollect.Status = "IDLE"
-            end
-        end
-        return true
-    end
-end
-
-local function waitWorldLoaded(targetClean: string, timeoutSec: number): boolean
-    local deadline = os.clock() + timeoutSec
-    while os.clock() < deadline do
-        World = findWorldFromAnySource()
-        local app = resolveAppContext()
-        local curW = sanitizeWorldName(getCurrentWorldName())
-        local wReady = app and app.world and app.world.fg ~= nil
-        if isPlayerInWorld() and curW == targetClean and (wReady or hasLiveEnginePos()) then
-            return true
-        end
-        task.wait(0.25)
-    end
-    return false
-end
-
-local function ensurePnBAndCollectActive(destX: number, destY: number, wasPnB: boolean, wasClaim: boolean, wasCollect: boolean)
-    -- Beri jeda singkat jika script PnB / ConfigManager baru saja boot dari autoexec
-    local waitDeadline = os.clock() + 3.0
-    while os.clock() < waitDeadline do
-        local acts = genv.PnB_Actions or shared.PnB_Actions
-        local st = genv.PnB_State or shared.PnB_State
-        if acts and st and st.selectedBlockId then
-            break
-        end
-        if not acts and not findAutoCollectStartButton() then
-            task.wait(0.25)
-        elseif acts and st and not st.selectedBlockId then
-            task.wait(0.25)
-        else
-            break
-        end
-    end
-
-    local pnbActions = genv.PnB_Actions or shared.PnB_Actions
-    local pnbState = genv.PnB_State or shared.PnB_State
-    local startedItems: { string } = {}
-
-    if pnbActions and type(pnbActions.rehook) == "function" then
-        pcall(pnbActions.rehook)
-        task.wait(0.1)
-    end
-
-    -- 1. Aktifkan PnB Auto Claim (💎 Claim: ON) jika diinginkan (tanpa flicker OFF->ON)
-    if (state.autoResumeClaim or wasClaim) and pnbActions and type(pnbActions.toggleClaim) == "function" then
-        state.statusText = "Mengaktifkan Auto Claim PnB..."
-        if updateStatusUI then pcall(updateStatusUI) end
-        local okClaim, claimActive = pcall(pnbActions.toggleClaim, true)
-        if okClaim and claimActive then
-            table.insert(startedItems, "Claim")
-            print("[AutoRejoin] Auto Claim PnB diaktifkan!")
-        end
-    end
-
-    -- 2. Start Auto PnB HANYA jika blok dipilih, bukan stop staff, dan stok item target masih ada
-    local blockedByOutOfStock = false
-    if (state.autoResumePnB or wasPnB) and pnbActions and type(pnbActions.togglePnB) == "function" then
-        if pnbState and not pnbState.standPos and destX > 0 and destY > 0 and type(pnbActions.setStandPos) == "function" then
-            pcall(pnbActions.setStandPos, destX, destY)
-        end
-
-        local stopReason = pnbState and pnbState.stopReason
-        local isStaffStop = (stopReason == "staff")
-        local outOfStock = (pnbState and (pnbState.outOfStock == true or stopReason == "out_of_stock")) or false
-        local hasStock = true
-        if type(pnbActions.hasStock) == "function" then
-            local okStock, stockRes = pcall(pnbActions.hasStock)
-            if okStock then
-                hasStock = (stockRes == true)
-            end
-        end
-
-        if pnbState and not pnbState.selectedBlockId then
-            warn("[AutoRejoin] Block PnB belum dipilih! Pilih item block di UI PnB terlebih dahulu.")
-            state.statusText = "Masuk World (Pilih Block PnB)"
-        elseif isStaffStop then
-            print("[AutoRejoin] Stop karena Staff terdeteksi — Auto PnB tetap dimatikan.")
-            state.statusText = "Stop Aman (Staff Terdeteksi)"
-        elseif outOfStock or not hasStock then
-            blockedByOutOfStock = true
-            if pnbState and pnbState.autoPnB then
-                pcall(pnbActions.togglePnB, false)
-            end
-            print("[AutoRejoin] Item target habis! Auto PnB tetap dimatikan (tidak dipaksa nyala).")
-            state.statusText = "Item Target Habis (PnB OFF)"
-        elseif pnbState and pnbState.autoPnB then
-            table.insert(startedItems, "PnB")
-        else
-            state.statusText = "Memulai Auto PnB..."
-            if updateStatusUI then pcall(updateStatusUI) end
-            local okPnB, pnbActive = pcall(pnbActions.togglePnB, true)
-            if okPnB and pnbActive then
-                table.insert(startedItems, "PnB")
-                print("[AutoRejoin] Auto PnB berhasil dijalankan!")
-            elseif pnbState and (pnbState.outOfStock or pnbState.stopReason == "out_of_stock") then
-                blockedByOutOfStock = true
-                state.statusText = "Item Target Habis (PnB OFF)"
-            end
-        end
-    end
-
-    -- 3. Aktifkan Script AutoCollect GUI (auto_collect_and_drop_manual) jika terpasang & diaktifkan
-    if state.autoStartCollectScript or wasCollect then
-        local hasCollectUI = findAutoCollectStartButton() ~= nil or (genv.AutoCollect and type(genv.AutoCollect.Start) == "function")
-        if hasCollectUI then
-            state.statusText = "Mengaktifkan AutoCollect..."
-            if updateStatusUI then pcall(updateStatusUI) end
-            local okCol = setAutoCollectRunning(true)
-            if okCol then
-                table.insert(startedItems, "AutoCollect")
-                print("[AutoRejoin] Script AutoCollect berhasil diaktifkan!")
-            end
-        end
-    end
-
-    if blockedByOutOfStock then
-        if #startedItems > 0 then
-            state.statusText = "Item Habis | PnB OFF (" .. table.concat(startedItems, "+") .. ")"
-        else
-            state.statusText = "Item Target Habis (PnB OFF)"
-        end
-    elseif #startedItems > 0 then
-        state.statusText = "Aktif (" .. table.concat(startedItems, " + ") .. ")"
-    elseif state.statusText == "Memulai Auto PnB..." or state.statusText == "Mengaktifkan Auto Claim PnB..." then
-        state.statusText = "Rejoin Selesai (Standby)"
-    end
-end
-
-local function performRejoinCycle(rawTarget: string?, isManual: boolean): boolean
-    local cleanTarget = sanitizeWorldName(rawTarget)
-    if #cleanTarget == 0 then
-        cleanTarget = sanitizeWorldName(getCurrentWorldName())
-        if #cleanTarget > 0 then state.targetWorld = cleanTarget end
-    end
-    if #cleanTarget == 0 or state.isRejoining then
-        return false
-    end
-
-    state.isRejoining = true
-    state.serverTeleportingUntil = 0
-    state.warpInFlight = false
-    state.warpInFlightStartedAt = 0
-    local pnbActions = genv.PnB_Actions or shared.PnB_Actions
-    local pnbState = genv.PnB_State or shared.PnB_State
-    local wasPnB = (pnbState and pnbState.autoPnB == true) or false
-    local wasClaim = (pnbState and pnbState.autoClaim == true) or false
-    local wasCollect = (genv.AutoCollect and genv.AutoCollect.Status == "START") or false
-
-    local okCycle, cycleResult = pcall(function()
-        if not isManual then
-            state.rejoinCount = state.rejoinCount + 1
-        end
-        state.statusText = string.format("Masuk World %s...", cleanTarget)
-        if updateStatusUI then pcall(updateStatusUI) end
-        print(string.format("[AutoRejoin] Memulai siklus rejoin -> %s (Rejoin #%d)", cleanTarget, state.rejoinCount))
-
-        -- 1. Hentikan worker sementara agar tidak bentrok saat warp & jalan
-        if pnbActions and type(pnbActions.togglePnB) == "function" and wasPnB then
-            pcall(pnbActions.togglePnB, false)
-        end
-        if wasCollect then
-            setAutoCollectRunning(false)
-        end
-        releaseMovementKeys()
-        task.wait(1.0)
-
-        -- 2. Warp berulang sampai benar-benar masuk world target (maks 90 detik)
-        local deadline = os.clock() + 90
-        local nextAttempt = 0
-        local enteredTarget = false
-        while os.clock() < deadline and (state.enabled or isManual) do
-            World = findWorldFromAnySource()
-            local curClean = sanitizeWorldName(getCurrentWorldName())
-            if isPlayerInWorld() and curClean == cleanTarget then
-                enteredTarget = true
-                break
-            end
-            if os.clock() >= nextAttempt and os.clock() >= state.serverTeleportingUntil and (not state.warpInFlight or (os.clock() - state.warpInFlightStartedAt) >= 12.0) then
-                nextAttempt = os.clock() + 4.0
-                attemptWarpWorld(cleanTarget)
-            end
-            task.wait(0.5)
-        end
-
-        if not enteredTarget then
-            state.statusText = "Gagal masuk " .. cleanTarget .. ", coba lagi"
-            warn("[AutoRejoin] Timeout masuk world " .. cleanTarget)
-            return false
-        end
-
-        -- 3. Tutup menu sisa (jika ada), tunggu grid & posisi karakter termuat, reset Net guard
-        closeMenuOverlays()
-        state.statusText = "Memuat map " .. cleanTarget .. "..."
-        if updateStatusUI then pcall(updateStatusUI) end
-        waitWorldLoaded(cleanTarget, 15.0)
-        task.wait(1.5)
-        closeMenuOverlays()
-
-        World = findWorldFromAnySource()
-        local app = resolveAppContext()
-        if app and app.world then
-            app.world.busySent = nil
-        end
-        pcall(healByteNet)
-        releaseMovementKeys()
-
-        -- 4. Jalan menuju posisi berdiri / posisi tersimpan
-        local destX, destY = resolveTargetDestination()
-        if destX > 0 and destY > 0 then
-            local curX, curY = getLivePos()
-            state.statusText = string.format("Menuju Pos (%d, %d)...", destX, destY)
-            if updateStatusUI then pcall(updateStatusUI) end
-            print(string.format("[AutoRejoin] Masuk %s! Spawn: (%.1f, %.1f) -> Target: (%d, %d)", cleanTarget, curX, curY, destX, destY))
-            for _ = 1, 2 do
-                if walkToTile(destX, destY, 15.0) then
-                    break
-                end
-                task.wait(0.4)
-            end
-            releaseMovementKeys()
-            task.wait(0.3)
-        end
-
-        -- 5. Jalankan Auto PnB & Auto Collect
-        ensurePnBAndCollectActive(destX, destY, wasPnB, wasClaim, wasCollect)
-        return true
-    end)
-
-    releaseMovementKeys()
-    state.outsideSeconds = 0
-    state.lastRejoinAt = os.clock()
-    state.warpInFlight = false
-    state.isRejoining = false
-    if okCycle and cycleResult == true then
-        saveConfigToDisk()
-        if updateStatusUI then pcall(updateStatusUI) end
-        return true
-    elseif not okCycle then
-        warn("[AutoRejoin] Error siklus rejoin: " .. tostring(cycleResult))
-        state.statusText = "Error Rejoin (Retry)"
-    end
-    if updateStatusUI then pcall(updateStatusUI) end
-    return false
-end
-
-
-local arCard = mk("Frame", page, {Size = UDim2.new(1, -24, 0, 410), Position = UDim2.fromOffset(12, 12), BackgroundColor3 = C.card}, 10)
-stroke(arCard, C.line, 1)
-local arPad = Instance.new("UIPadding")
-arPad.PaddingTop, arPad.PaddingBottom = UDim.new(0, 12), UDim.new(0, 12)
-arPad.PaddingLeft, arPad.PaddingRight = UDim.new(0, 12), UDim.new(0, 12)
-arPad.Parent = arCard
-local arLayout = Instance.new("UIListLayout")
-arLayout.Padding = UDim.new(0, 7)
-arLayout.SortOrder = Enum.SortOrder.LayoutOrder
-arLayout.Parent = arCard
-local function arLabel(txt, h, color, bold)
-    return mk("TextLabel", arCard, {Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1, Text = txt, TextColor3 = color or C.text, TextSize = 11, Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true})
-end
-local arTitle = arLabel("AUTO REJOIN", 18, C.text, true)
-local statusLabel = arLabel("Status: Menyiapkan watchdog...", 18, C.green, true)
-local worldLabel = arLabel("World: ---  •  Target: ---", 18, C.sub, false)
-local posLabel = arLabel("Posisi: (0, 0)  •  Tujuan: (0, 0)", 18, C.sub, false)
-local statsLabel = arLabel("Anti-AFK: ON  •  Rejoin: 0", 18, C.sub, false)
-local function arButton(txt, callback, color)
-    local b = mk("TextButton", arCard, {Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = color or C.btn, Text = txt, TextColor3 = C.text, Font = Enum.Font.GothamSemibold, TextSize = 11}, 7)
-    b.MouseButton1Click:Connect(callback)
-    return b
-end
-local toggleBtn
-toggleBtn = arButton("Auto Rejoin: ON", function()
-    state.enabled = not state.enabled
-    toggleBtn.Text = state.enabled and "Auto Rejoin: ON" or "Auto Rejoin: OFF"
-    toggleBtn.BackgroundColor3 = state.enabled and C.green or C.btn
-    updateStatusUI()
-end, C.green)
-local pinBtn
-pinBtn = arButton("Kunci World & Posisi Sekarang", function()
-    elevate()
-    local x, y = getLivePos()
-    local w = sanitizeWorldName(getCurrentWorldName())
-    if #w > 0 then state.targetWorld = w end
-    state.lastX, state.lastY = math.floor(x), math.floor(y)
-    state.pinnedPos = true
-    local actions = genv.PnB_Actions or shared.PnB_Actions
-    local pstate = genv.PnB_State or shared.PnB_State
-    if actions and pstate and not pstate.standPos and type(actions.setStandPos) == "function" then
-        pcall(actions.setStandPos, state.lastX, state.lastY)
-    end
-    pinBtn.Text = "Posisi Terkunci  •  Klik untuk perbarui"
-    saveConfigToDisk()
-    updateStatusUI()
-end)
-local unlockBtn = arButton("Lepas Kunci Posisi", function()
-    state.pinnedPos = false
-    pinBtn.Text = "Kunci World & Posisi Sekarang"
-    saveConfigToDisk()
-    updateStatusUI()
-end)
-local warpBtn = arButton("Rejoin / Masuk World Sekarang", function()
-    task.spawn(function() performRejoinCycle(state.targetWorld, true) end)
-end, C.accent)
-local pnbCheck
-pnbCheck = arButton("", function()
-    state.autoResumePnB = not state.autoResumePnB
-    pnbCheck.Text = state.autoResumePnB and "✓  Lanjutkan PnB setelah rejoin" or "○  Lanjutkan PnB setelah rejoin"
-    saveConfigToDisk()
-end)
-local claimCheck
-claimCheck = arButton("", function()
-    state.autoResumeClaim = not state.autoResumeClaim
-    claimCheck.Text = state.autoResumeClaim and "✓  Lanjutkan Auto Claim" or "○  Lanjutkan Auto Claim"
-    saveConfigToDisk()
-end)
-local afkCheck
-afkCheck = arButton("", function()
-    state.antiAFK = not state.antiAFK
-    afkCheck.Text = state.antiAFK and "✓  Anti-AFK aktif" or "○  Anti-AFK nonaktif"
-    saveConfigToDisk()
-    updateStatusUI()
-end)
-pnbCheck.Text = state.autoResumePnB and "✓  Lanjutkan PnB setelah rejoin" or "○  Lanjutkan PnB setelah rejoin"
-claimCheck.Text = state.autoResumeClaim and "✓  Lanjutkan Auto Claim" or "○  Lanjutkan Auto Claim"
-afkCheck.Text = state.antiAFK and "✓  Anti-AFK aktif" or "○  Anti-AFK nonaktif"
-updateStatusUI = function()
-    elevate()
-    local x, y = getLivePos()
-    local w = getCurrentWorldName() or "---"
-    local inW = isPlayerInWorld()
-    local dx, dy = resolveTargetDestination()
-    statusLabel.Text = (not state.enabled and "Paused" or state.isRejoining and (state.statusText or "Rejoining...") or (state.statusText or "Memantau World"))
-    statusLabel.TextColor3 = not state.enabled and C.red or state.isRejoining and C.accent or C.green
-    worldLabel.Text = string.format("World: %s  •  Target: %s", inW and w or "Menu/Lobby", (#(state.targetWorld or "") > 0 and state.targetWorld or "---"))
-    posLabel.Text = string.format("Live: (%.1f, %.1f)  •  Tujuan: (%d, %d)", x, y, dx, dy)
-    statsLabel.Text = string.format("Anti-AFK: %s  •  Rejoin: %d", state.antiAFK and "ON" or "OFF", state.rejoinCount)
-    toggleBtn.Text = state.enabled and "Auto Rejoin: ON" or "Auto Rejoin: OFF"
-    toggleBtn.BackgroundColor3 = state.enabled and C.green or C.btn
-end
-updateTargetUI = updateStatusUI
--- =========================================================================
--- 🔄 MAIN REJOIN & RETURN WATCHDOG LOOP
--- =========================================================================
-state.watchdogThread = task.spawn(function()
-    elevate()
-    print("[AutoRejoin] Watchdog Auto Rejoin & Auto Start (PnB + Collect) aktif.")
-    state.outsideSeconds = 0
-
-    while true do
-        task.wait(1.0)
-        local okTick, errTick = pcall(function()
-            elevate()
-            World = findWorldFromAnySource()
-            local inWorld = isPlayerInWorld()
-            local curW = sanitizeWorldName(getCurrentWorldName())
-            local targetClean = sanitizeWorldName(state.targetWorld)
-            if #targetClean == 0 then
-                local pnbSaved = sanitizeWorldName(genv.PnB_SavedWorld or shared.PnB_SavedWorld)
-                if #pnbSaved > 0 and pnbSaved ~= "START" then
-                    state.targetWorld = pnbSaved
-                    targetClean = pnbSaved
-                end
-            end
-            local pnbState = genv.PnB_State or shared.PnB_State
-            local pnbOrCollectIntent = (pnbState and pnbState.autoPnB == true) or (genv.AutoCollect and genv.AutoCollect.Status == "START") or false
-            local wrongWorld = inWorld and #targetClean > 0 and #curW > 0 and curW ~= targetClean and (state.pinnedPos or pnbOrCollectIntent)
-
-            if inWorld and not wrongWorld then
-                state.outsideSeconds = 0
-                state.serverTeleportingUntil = 0
-                if #curW > 0 then
-                    state.currentWorld = curW
-                    if not state.pinnedPos and (#targetClean == 0 or curW ~= "START") then
-                        state.targetWorld = curW
-                    end
-                end
-
-                -- Simpan/sinkronkan tujuan posisi tanpa merusak StandPos atau posisi terkunci
-                if not state.isRejoining and not state.isWalking and not state.pinnedPos then
-                    if pnbState and pnbState.standPos and type(pnbState.standPos.x) == "number" and pnbState.standPos.x > 0 then
-                        state.lastX = math.floor(pnbState.standPos.x)
-                        state.lastY = math.floor(pnbState.standPos.y)
-                    elseif genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and type(genv.AutoBreakCustom.StandPos.x) == "number" and genv.AutoBreakCustom.StandPos.x > 0 then
-                        state.lastX = math.floor(genv.AutoBreakCustom.StandPos.x)
-                        state.lastY = math.floor(genv.AutoBreakCustom.StandPos.y)
-                    elseif (os.clock() - state.lastRejoinAt) > 6 then
-                        local px, py = getLivePos()
-                        if px > 0 and py > 0 and hasLiveEnginePos() then
-                            state.lastX = math.floor(px)
-                            state.lastY = math.floor(py)
-                        end
-                    end
-                end
-
-                -- Simpan targetWorld & posisi secara berkala ke disk agar saat tiba-tiba keluar/restart ke WorldPicker tetap ingat world target
-                local nowTarget = sanitizeWorldName(state.targetWorld)
-                if #nowTarget > 0 and nowTarget ~= "START" and (nowTarget ~= state.lastSavedTarget or (os.clock() - state.lastSavedAt) >= 30) then
-                    state.lastSavedTarget = nowTarget
-                    state.lastSavedAt = os.clock()
-                    saveConfigToDisk()
-                end
-
-                if pnbState and not pnbState.autoPnB and (pnbState.outOfStock == true or pnbState.stopReason == "out_of_stock") then
-                    state.statusText = "Item Target Habis (PnB OFF)"
-                elseif pnbState and pnbState.autoPnB and state.statusText == "Item Target Habis (PnB OFF)" then
-                    state.statusText = "Memantau World (PnB ON)"
-                end
-            else
-                state.outsideSeconds = state.outsideSeconds + 1
-            end
-
-            local triggerThreshold = isMenuPickerVisible() and 3 or 4
-            if not (inWorld and not wrongWorld) and state.enabled and #targetClean > 0 and state.outsideSeconds <= triggerThreshold then
-                state.statusText = string.format("Di luar world (%d/%ds)...", state.outsideSeconds, triggerThreshold)
-            end
-
-            if updateStatusUI then pcall(updateStatusUI) end
-
-            -- 🚨 TRIGGER REJOIN: Jika terdeteksi keluar world (WorldPicker / Menu / START wrong world)
-            targetClean = sanitizeWorldName(state.targetWorld)
-            if state.enabled and state.outsideSeconds >= triggerThreshold and (not inWorld or wrongWorld) and #targetClean > 0 and not state.isRejoining then
-                performRejoinCycle(targetClean, false)
-            end
-        end)
-        if not okTick then
-            warn("[AutoRejoin] Error loop watchdog: " .. tostring(errTick))
-        end
-    end
-end)
-
--- =========================================================================
--- 🧹 CLEANUP HANDLER
--- =========================================================================
-local function cleanup()
-    state.enabled = false
-    state.antiAFK = false
-    for _, conn in ipairs(state.connections) do
-        pcall(function() conn:Disconnect() end)
-    end
-    state.connections = {}
-    if state.watchdogThread then pcall(task.cancel, state.watchdogThread) end
-    if state.afkThread then pcall(task.cancel, state.afkThread) end
-    print("[AutoRejoin] Script dihentikan dan dibersihkan.")
-end
-
-genv.AutoRejoin_Cleanup = cleanup
-shared.AutoRejoin_Cleanup = cleanup
-
-print("[AutoRejoin] Auto Rejoin & Position Guardian (Ultra Pro V1.0) siap digunakan!")
-
-Hub.registerModule("AutoRejoin", {
-    isRunning = function() return state.enabled == true end,
-    -- Sengaja tidak mematikan Auto Rejoin dari lifecycle modul umum.
-    -- Pengguna tetap dapat OFF/ON melalui toggle khusus Auto Rejoin.
-    stop = function() end,
-    cleanup = function() if cleanup then cleanup() end end,
-})
-end})
-
-Hub.define("PnB", {order = 2, icon = "🧱", label = "Put & Break", sub = "PnB + Auto Claim", short = "PnB", theme = false, init = function(Hub, page)
+Hub.define("PnB", {order = 1, icon = "🧱", label = "Put & Break", sub = "PnB + Auto Claim", short = "PnB", theme = false, init = function(Hub, page)
 -- =========================================================================
 -- 🧱 PUT & BREAK (PnB) & AUTO CLAIM SCRIPT (PRO V7.1 - CLEAN & PURE ENGINE)
 -- Game: Growblox (Place ID: 112863874972771)
@@ -3648,7 +2216,7 @@ local state = {
     claimThread = nil :: thread?,
     rejoinThread = nil :: thread?,
     savedWorldName = nil :: string?,
-    autoRejoinWorld = false :: boolean,
+    autoRejoinWorld = true :: boolean,
     wasRunningBeforeDisconnect = false :: boolean,
     walkTo = nil :: any,
     startWorker = nil :: any,
@@ -4243,120 +2811,35 @@ end
 -- =========================================================================
 -- ⚡ ULTRA CLEAN DROP COLLECTION (100% Native - ZERO Teleport & ZERO Glitch)
 -- =========================================================================
-local MAX_INFLIGHT_TAKES = 6
-local STALE_TAKING_TIMEOUT = 6.5
-local REFUSED_COOLDOWN = 1.05
-
-local function healDropState(d: any, now: number, resetFailedIfReady: boolean?)
-    if type(d) ~= "table" then return end
-    if d.taking and (now - (d.takingAt or 0)) > STALE_TAKING_TIMEOUT then
-        d.taking = false
-        d.takingAt = nil
-        d.flown = nil
-        if d.frame then
-            pcall(function() d.frame.Visible = not d.culled end)
-        end
-    elseif d.flown and not d.taking and d.frame then
-        d.flown = nil
-        pcall(function() d.frame.Visible = not d.culled end)
-    end
-    if resetFailedIfReady and d.failedUntil and now >= d.failedUntil then
-        local refusedAge = d.refused and (now - d.refused) or math.huge
-        if refusedAge >= REFUSED_COOLDOWN then
-            d.failedUntil = nil
-        end
-    end
-end
-
-local function healWorldDrops(dropList: any?, resetFailedIfReady: boolean?)
-    pcall(function()
-        local list = dropList or PnB_getDropList() or dropsTable
-        if type(list) ~= "table" then return end
-        local now = os.clock()
-        for _, d in ipairs(list) do
-            healDropState(d, now, resetFailedIfReady)
-        end
-    end)
-end
-
-local function isDropTileSolid(app: any, dx: number, dy: number): boolean
-    if not app then return false end
-    local solidFn = (type(app.solidAt) == "function" and app.solidAt)
-        or (app.world and type(app.world.solidAt) == "function" and app.world.solidAt)
-    if not solidFn then return false end
-    local ok, isSolid = pcall(solidFn, math.floor(dx), math.floor(dy))
-    return ok and isSolid == true
-end
-
-local function canAcceptDrop(bp: any, dropId: number): (boolean, number)
-    if dropId == 112 then
-        return true, math.huge
-    end
-    if bp then
-        local room: number
-        if type(bp.room) == "function" then
-            local okR, rVal = pcall(function() return bp:room(dropId) end)
-            room = (okR and type(rVal) == "number") and rVal or (200 - PnB_getItemCount(dropId))
-        else
-            room = 200 - PnB_getItemCount(dropId)
-        end
-        return room > 0, math.max(0, room)
-    end
-    return true, math.huge
-end
-
-local function isSeedDropTileMatch(sPos: any, sId: number?, d: any): boolean
-    if not sPos or not sId or not d or d.id ~= sId then
-        return false
-    end
-    if type(d.x) ~= "number" or type(d.y) ~= "number" then
-        return false
-    end
-    -- Cek HANYA tile SeedDropPos yang tepat (+ toleransi 0.65 di tile tersebut) agar tile PnB di sebelahnya tidak ikut terblokir!
-    if math.floor(d.x) == sPos.x and math.floor(d.y) == sPos.y then
-        return true
-    end
-    local sx = d.x - (sPos.x + 0.50)
-    local sy = d.y - (sPos.y + 0.50)
-    return (sx * sx + sy * sy) <= 0.42
-end
-
 local function collectDropSync(u13: any): boolean
-    if not u13 or type(u13.uid) ~= "number" or (u13.n or 0) <= 0 or u13.taken or u13.pending or u13.display then return false end
+    if not u13 or u13.taking or type(u13.uid) ~= "number" or (u13.n or 0) <= 0 then return false end
     local now = os.clock()
-    healDropState(u13, now, true)
-    if u13.taking then return false end
     if u13.failedUntil and now < u13.failedUntil then return false end
-    if u13.refused and (now - u13.refused) < REFUSED_COOLDOWN then return false end
-    -- 🛡️ Cooldown readyAt (delay setelah player drop, cegah server menolak take packet)
+    -- 🛡️ Cooldown readyAt (1.0s delay setelah balok pecah, cegah server menolak take packet)
     if u13.readyAt and now < u13.readyAt then return false end
 
-    local app = resolveAppContext()
-    if isDropTileSolid(app, u13.x or 0, u13.y or 0) then
-        return false
-    end
-
     elevate()
+    u13.pending = nil
     u13.armed = true
 
     local bp = refreshBackpackReference()
-    local allowed, roomLimit = canAcceptDrop(bp, u13.id)
     local n = u13.n or 1
-    if u13.id ~= 112 then
-        n = math.min(u13.n or 1, roomLimit)
+    if u13.id ~= 112 and bp then
+        local currentCount = PnB_getItemCount(u13.id)
+        local room = (bp.room and bp:room(u13.id)) or (200 - currentCount)
+        n = math.min(u13.n, room)
     end
 
-    if not allowed or n <= 0 then
+    if n <= 0 then
         u13.failedUntil = now + 1.0
+        local app = resolveAppContext()
         if app and app.invUI and app.invUI.bubble then
             pcall(app.invUI.bubble, "(backpack full)")
         end
         return false
     end
 
-    local preN = tonumber(u13.n) or n
     u13.taking = true
-    u13.takingAt = now
 
     -- 💎 Non-blocking spawn: takeDrop me-yield coroutine menunggu respon server ("took")
     task.spawn(function()
@@ -4364,16 +2847,12 @@ local function collectDropSync(u13: any): boolean
         local cleanN = math.clamp(math.floor(tonumber(n) or 1), 1, 65535)
         local success, err = pcall(World.takeDrop, cleanUid, cleanN)
         u13.taking = false
-        u13.takingAt = nil
         if not success then
-            pcall(healByteNet)
+            pcall(healByteNet, true)
         end
 
         if success and type(err) == "number" and err > 0 then
-            u13.failCount = 0
-            u13.failedUntil = nil
-            u13.refused = nil
-            local curApp = resolveAppContext()
+            local app = resolveAppContext()
 
             -- 🌟 Sfx & Animasi terbang ke tas (resmi game engine)
             pcall(function()
@@ -4384,58 +2863,39 @@ local function collectDropSync(u13: any): boolean
                         Sfx.play("object_collect")
                     end
                 end
-                if curApp and type(curApp.flyToBackpack) == "function" and not u13.flown then
+                if app and type(app.flyToBackpack) == "function" and not u13.flown then
                     u13.flown = true
-                    local px = curApp.PX or 64
-                    local vl = curApp.viewLeft or 0
-                    local vt = curApp.viewTop or 0
-                    curApp.flyToBackpack(u13.id, Vector2.new((u13.x - vl) * px, (u13.y - vt) * px))
+                    local px = app.PX or 64
+                    local vl = app.viewLeft or 0
+                    local vt = app.viewTop or 0
+                    app.flyToBackpack(u13.id, Vector2.new((u13.x - vl) * px, (u13.y - vt) * px))
                 end
             end)
 
-            -- 🎒 Update tas lokal + sync Net bila inventori penuh/desync & console log resmi
+            -- 🎒 Update tas lokal & console log resmi
             pcall(function()
                 if u13.id ~= 112 then
-                    local addedAmount = 0
-                    if curApp and curApp.inv and type(curApp.inv.add) == "function" then
-                        local okA, resA = pcall(function() return curApp.inv:add(u13.id, err) end)
-                        if okA and type(resA) == "number" then
-                            addedAmount = resA
-                        elseif okA then
-                            addedAmount = err
-                        end
-                    elseif bp and type(bp.add) == "function" then
-                        local okB, resB = pcall(function() return bp:add(u13.id, err) end)
-                        if okB and type(resB) == "number" then
-                            addedAmount = resB
-                        elseif okB then
-                            addedAmount = err
-                        end
+                    local added = false
+                    if app and app.inv and type(app.inv.add) == "function" then
+                        local okA, res = pcall(function() return app.inv:add(u13.id, err) end)
+                        if okA then added = true end
                     end
-                    if addedAmount < err then
-                        task.spawn(function()
-                            local netMod = ensureNet()
-                            if netMod and type(netMod.call) == "function" then
-                                local okS, invRes = pcall(netMod.call, "GetInventory")
-                                if okS and type(invRes) == "table" and type(invRes.slots) == "table" and curApp and type(curApp.syncInventory) == "function" then
-                                    pcall(curApp.syncInventory, invRes.slots, invRes.capacity)
-                                end
-                            end
-                        end)
+                    if not added and bp and type(bp.add) == "function" then
+                        pcall(function() bp:add(u13.id, err) end)
                     end
-                    if curApp and curApp.inv and curApp.inv.changed then
-                        pcall(function() curApp.inv.changed:Fire() end)
+                    if app and app.inv and app.inv.changed then
+                        pcall(function() app.inv.changed:Fire() end)
                     end
-                    if curApp and curApp.invUI and type(curApp.invUI.refresh) == "function" then
-                        pcall(curApp.invUI.refresh)
+                    if app and app.invUI and type(app.invUI.refresh) == "function" then
+                        pcall(app.invUI.refresh)
                     end
                     local v1 = ItemDB and ItemDB[u13.id]
-                    if v1 and curApp and curApp.invUI and curApp.invUI.console then
-                        pcall(curApp.invUI.console, string.format("`5[``Collect`5]`` You collected `w%d %s``!", err, v1.name))
+                    if v1 and app and app.invUI and app.invUI.console then
+                        pcall(app.invUI.console, string.format("`5[``Collect`5]`` You collected `w%d %s``!", err, v1.name))
                     end
                 else
-                    if curApp and curApp.invUI and curApp.invUI.addGems then
-                        pcall(curApp.invUI.addGems, err)
+                    if app and app.invUI and app.invUI.addGems then
+                        pcall(app.invUI.addGems, err)
                     end
                 end
             end)
@@ -4444,55 +2904,64 @@ local function collectDropSync(u13: any): boolean
                 pcall(updatePickButton)
             end
 
-            -- 🧹 Sinkronkan drop aman: cegah double-subtract / menghapus visual drop yang masih ada di server!
+            -- 🧹 Bersihkan drop dari dunia game (menghilangkan bug visual klaim berulang-ulang)
             pcall(function()
-                local dList = PnB_getDropList()
-                local stillListed = dList and table.find(dList, u13) ~= nil
-                local currentN = tonumber(u13.n) or 0
-                local expectedAfter = math.max(0, preN - err)
+                local remainingN = (u13.n or err) - err
+                if app and type(app.setDropCount) == "function" then
+                    pcall(app.setDropCount, u13, remainingN)
+                elseif setDropCount then
+                    pcall(setDropCount, u13, remainingN)
+                end
 
-                -- Hanya kurangi via setDropCount resmi JIKA tabel drop masih ada dan Net belum menguranginya duluan
-                if stillListed and currentN > expectedAfter and not u13.taken then
-                    local remainingN = math.max(0, currentN - err)
-                    if curApp and type(curApp.setDropCount) == "function" then
-                        pcall(curApp.setDropCount, u13, remainingN)
-                    elseif setDropCount then
-                        pcall(setDropCount, u13, remainingN)
-                    else
-                        u13.n = remainingN
-                        if remainingN <= 0 and dList then
-                            local idx = table.find(dList, u13)
-                            if idx then table.remove(dList, idx) end
-                            if u13.frame then
-                                pcall(function() u13.frame:Destroy() end)
-                                u13.frame = nil
-                            end
-                        end
+                if remainingN <= 0 then
+                    local dList = PnB_getDropList()
+                    if dList then
+                        local idx = table.find(dList, u13)
+                        if idx then table.remove(dList, idx) end
                     end
-                    if remainingN <= 0 then
-                        u13.taken = true
-                    else
-                        u13.flown = nil
-                        if u13.frame then
-                            pcall(function() u13.frame.Visible = not u13.culled end)
-                        end
+                    if dropsTable then
+                        local idx2 = table.find(dropsTable, u13)
+                        if idx2 then table.remove(dropsTable, idx2) end
                     end
-                elseif stillListed and currentN > 0 then
-                    u13.flown = nil
+                    u13.n = 0
+                    u13.taken = true
                     if u13.frame then
-                        pcall(function() u13.frame.Visible = not u13.culled end)
+                        pcall(function() u13.frame:Destroy() end)
+                        u13.frame = nil
                     end
+                else
+                    u13.n = remainingN
+                    u13.flown = nil
+                    if u13.frame then u13.frame.Visible = not u13.culled end
                 end
             end)
         else
-            -- Refused / gagal oleh server: cooldown standar 1.05s tanpa merusak frame asli
-            local failNow = os.clock()
+            -- Refused oleh server: beri cooldown jeda agar tidak spamming
             u13.failCount = (u13.failCount or 0) + 1
-            u13.refused = failNow
-            u13.failedUntil = failNow + REFUSED_COOLDOWN
-            u13.flown = nil
-            if u13.frame then
-                pcall(function() u13.frame.Visible = not u13.culled end)
+            if u13.failCount >= 3 then
+                -- Drop ditolak server 3x: JANGAN dihapus dari layar (drop masih ada di server, nanti muncul lagi
+                -- saat rejoin). Cukup dilewati 10 detik lalu dicoba lagi.
+                local nowRef = os.clock()
+                if nowRef - (u13.lastRefuseLog or 0) > 10 then
+                    u13.lastRefuseLog = nowRef
+                    print(string.format("[PnB] drop id=%s uid=%s x=%.1f y=%.1f jml=%s ditolak server 3x, dilewati 10 detik (tidak dihapus).",
+                        tostring(u13.id), tostring(u13.uid), tonumber(u13.x) or 0, tonumber(u13.y) or 0, tostring(u13.n)))
+                end
+                u13.failCount = 0
+                u13.refused = nowRef
+                u13.failedUntil = nowRef + 10
+                u13.skipUntil = nowRef + 10
+                u13.flown = nil
+                if u13.frame then
+                    u13.frame.Visible = not u13.culled
+                end
+            else
+                u13.refused = os.clock()
+                u13.failedUntil = os.clock() + 0.15
+                u13.flown = nil
+                if u13.frame then
+                    u13.frame.Visible = not u13.culled
+                end
             end
         end
     end)
@@ -4504,6 +2973,8 @@ local isScanningDrops = false
 local lastScanTime = 0
 local function vacuumNearbyDrops()
     if not state.autoClaim then return end
+    -- ⏸️ Fase taruh+hancurkan batch: JANGAN ambil drop dulu (cegah ghost item). Diambil di collectDropsAfterBreak.
+    if os.clock() < (state.deferVacuumUntil or 0) then return end
     local now = os.clock()
     -- Perlindungan terhadap thread deadlock: reset jika scan berjalan > 0.30s
     if isScanningDrops and (now - lastScanTime) < 0.30 then return end
@@ -4521,40 +2992,41 @@ local function vacuumNearbyDrops()
         local totalDrops = #list
         if totalDrops == 0 then return end
 
-        local app = resolveAppContext()
-        local bp = refreshBackpackReference()
-        local maxRange = state.maxCollectRange or 1.95
+        local maxRange = state.maxCollectRange or 2.20
         local maxRangeSq = maxRange * maxRange
         local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
-        local sId = state.targetSeedId
+        local sId = state.targetSeedId 
             or (genv.AutoBreakCustom and tonumber(genv.AutoBreakCustom.TargetSeedID))
             or findMatchingSeedId(state.selectedBlockId)
 
-        local inFlight = 0
         local targets = {}
         for i = 1, totalDrops do
             local d = list[i]
-            if d then
-                healDropState(d, now, true)
-                if d.taking then
-                    inFlight = inFlight + 1
-                elseif not d.taken and not d.pending and not d.display and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y then
-                    local readyOk = not d.readyAt or now >= d.readyAt
-                    local failedOk = not (d.failedUntil and now < d.failedUntil)
-                    local refusedOk = not (d.refused and (now - d.refused) < REFUSED_COOLDOWN)
-                    if readyOk and failedOk and refusedOk and not isDropTileSolid(app, d.x, d.y) then
+            if d and not d.taking and not d.taken and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y then
+                if not d.readyAt or now >= d.readyAt then
+                    local isFailed = d.failedUntil and now < d.failedUntil
+                    if not isFailed then
                         local dx = d.x - curX
-                        local aabbBound = maxRange + 0.5
-                        if dx <= aabbBound and dx >= -aabbBound then
+                        if dx <= 2.8 and dx >= -2.8 then
                             local dy = d.y - curY
-                            if dy <= aabbBound and dy >= -(maxRange + 2.2) then
-                                if not isSeedDropTileMatch(sPos, sId, d) and canAcceptDrop(bp, d.id) then
-                                    -- Clamp Y terhadap tinggi badan pemain agar drop atas kepala (-1,-2 .. 1,-2) ikut terhisap magnet
+                            if dy <= 2.8 and dy >= -3.5 then
+                                -- 🛡️ EXCLUDE SEED DROP PILE: HANYA abaikan jika item ini memang seed target
+                                local isSeedDropPile = false
+                                if sPos and sId and d.id == sId then
+                                    local sx = d.x - (sPos.x + 0.50)
+                                    local sy = d.y - (sPos.y + 0.50)
+                                    if (sx * sx + sy * sy) <= 0.36 then -- FIX: radius 1.5 -> 0.6 tile, seed di tile sebelah Pos Drop tidak lagi diabaikan
+                                        isSeedDropPile = true
+                                    end
+                                end
+
+                                if not isSeedDropPile then
                                     local clampedY = math.clamp(d.y, curY - 2.0, curY)
                                     local cdy = d.y - clampedY
                                     local distSq = dx * dx + cdy * cdy
                                     if distSq <= maxRangeSq then
-                                        table.insert(targets, { drop = d, distSq = distSq })
+                                        table.insert(targets, {drop = d, distSq = distSq})
+                                        if #targets >= 12 then break end
                                     end
                                 end
                             end
@@ -4564,22 +3036,136 @@ local function vacuumNearbyDrops()
             end
         end
 
-        local slotsAvailable = MAX_INFLIGHT_TAKES - inFlight
-        if #targets > 0 and slotsAvailable > 0 then
+        if #targets > 0 then
             if #targets > 1 then
                 table.sort(targets, function(a, b) return a.distSq < b.distSq end)
             end
-            local dispatched = 0
             for _, entry in ipairs(targets) do
-                if not state.autoClaim or dispatched >= slotsAvailable then break end
-                if collectDropSync(entry.drop) then
-                    dispatched = dispatched + 1
-                end
+                if not state.autoClaim then break end
+                collectDropSync(entry.drop)
             end
         end
     end)
 
     isScanningDrops = false
+end
+
+-- Drop yang layak diambil dari posisi pemain sekarang (aturan sama dengan vacuumNearbyDrops)
+local function getCollectableDrops(curX: number, curY: number): {any}
+    local out = {}
+    local list = PnB_getDropList()
+    if not list then return out end
+    local maxRange = state.maxCollectRange or 2.20
+    local maxRangeSq = maxRange * maxRange
+    local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
+    local sId = state.targetSeedId
+        or (genv.AutoBreakCustom and tonumber(genv.AutoBreakCustom.TargetSeedID))
+        or findMatchingSeedId(state.selectedBlockId)
+    for i = 1, #list do
+        local d = list[i]
+        if d and not d.taken and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y
+            and not (d.skipUntil and os.clock() < d.skipUntil) then
+            local dx = d.x - curX
+            local dy = d.y - curY
+            if dx <= 2.8 and dx >= -2.8 and dy <= 2.8 and dy >= -3.5 then
+                local isSeedPile = false
+                if sPos and sId and d.id == sId then
+                    local sx = d.x - (sPos.x + 0.50)
+                    local sy = d.y - (sPos.y + 0.50)
+                    if (sx * sx + sy * sy) <= 0.36 then isSeedPile = true end
+                end
+                if not isSeedPile then
+                    local cdy = d.y - math.clamp(d.y, curY - 2.0, curY)
+                    if dx * dx + cdy * cdy <= maxRangeSq then
+                        table.insert(out, d)
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- 📦 AMBIL DROP SETELAH SEMUA BLOK HANCUR (anti ghost-item)
+-- Dipanggil SETELAH seluruh blok batch (1 / 2 / 3 / 6 / custom) selesai dihancurkan.
+-- Drop diambil SATU PER SATU, dikelompokkan per tile (urutan = urutan tile), tiap take ditunggu
+-- sampai selesai. Diulang sampai tidak ada drop yang masih mengambang, baru loop berikutnya jalan.
+local function collectDropsAfterBreak(tiles: {{x: number, y: number}}?)
+    if not state.autoClaim then
+        state.deferVacuumUntil = 0
+        return
+    end
+    state.deferVacuumUntil = os.clock() + 12 -- tahan vacuum otomatis selama batch collect
+    task.wait(0.03) -- beri waktu drop muncul / mendarat
+
+    local deadline = os.clock() + 6.0
+    local lastCount = math.huge
+    local stall = 0
+    local round = 0
+
+    while state.autoPnB and state.autoClaim and os.clock() < deadline do
+        local curX = PnB_getPX() or 0
+        local curY = PnB_getPY() or 0
+        local eligible = getCollectableDrops(curX, curY)
+        if #eligible == 0 then break end
+        round += 1
+
+        -- urutkan per tile: drop yang paling dekat kolom tile 1, lalu tile 2, dst.; sisanya di akhir
+        local ordered, used = {}, {}
+        for _, t in ipairs(tiles or {}) do
+            local cx, cy = t.x + 0.5, t.y + 0.5
+            local bucket = {}
+            for _, d in ipairs(eligible) do
+                if not used[d] and math.abs(d.x - cx) <= 1.0 then
+                    used[d] = true
+                    table.insert(bucket, d)
+                end
+            end
+            table.sort(bucket, function(a, b)
+                return (a.x - cx)^2 + (a.y - cy)^2 < (b.x - cx)^2 + (b.y - cy)^2
+            end)
+            for _, d in ipairs(bucket) do table.insert(ordered, d) end
+        end
+        for _, d in ipairs(eligible) do
+            if not used[d] then table.insert(ordered, d) end
+        end
+
+        if updateStatusLabel then
+            updateStatusLabel(string.format("📦 Ambil %d drop satu per satu (putaran %d)...", #ordered, round))
+        end
+
+        for _, d in ipairs(ordered) do
+            if not (state.autoPnB and state.autoClaim) then break end
+            if not d.taken and (d.n or 0) > 0 then
+                -- tunggu drop siap diambil (cooldown readyAt), maks 1.2 detik
+                local readyWait = os.clock() + 1.2
+                while d.readyAt and os.clock() < d.readyAt and os.clock() < readyWait do
+                    task.wait(0.01)
+                end
+                d.failedUntil = nil
+                if collectDropSync(d) then
+                    -- tunggu respon server untuk drop ini sebelum lanjut ke drop berikutnya
+                    local t0 = os.clock()
+                    while d.taking and os.clock() - t0 < 1.0 do task.wait(0.01) end
+                    task.wait(0.01)
+                end
+            end
+        end
+
+        -- verifikasi: kalau jumlah drop tersisa tidak berkurang 3 putaran berturut-turut, berhenti menunggu
+        local remaining = #getCollectableDrops(PnB_getPX() or curX, PnB_getPY() or curY)
+        if remaining >= lastCount then stall += 1 else stall = 0 end
+        lastCount = remaining
+        if remaining == 0 then break end
+        if stall >= 3 then
+            print(string.format("[PnB] %d drop masih mengambang & tidak bisa diambil, lanjut loop.", remaining))
+            break
+        end
+        task.wait(0.02)
+    end
+
+    state.deferVacuumUntil = 0 -- lepas tahanan: vacuum otomatis jalan lagi
+    vacuumNearbyDrops()        -- sapu terakhir (gems / sisa)
 end
 
 local function startClaimWorker()
@@ -4892,6 +3478,7 @@ local function breakTile(tx: number, ty: number, blockId: number?)
     task.wait(0.03)
 
     local layer = blockId and getItemLayer(blockId) or "fg"
+    waitPlaceDebounce()
     local maxAttempts = 35
     local attempts = 0
     while attempts < maxAttempts and state.autoPnB do
@@ -4925,13 +3512,8 @@ local function breakTile(tx: number, ty: number, blockId: number?)
         task.wait(math.max(0.06, state.punchDelay))
     end
 
-    -- ⚡ Pastikan tile tercatat 0 secara lokal agar tidak ada ghost block
-    pcall(function()
-        local tw = (layer == "bg") and World.bg or World.fg
-        if tw and tw[ty] then
-            tw[ty][tx] = 0
-        end
-    end)
+    -- ✅ Verifikasi blok benar-benar hancur di server (dulu tile dipaksa 0 lokal -> blok balik lagi saat server koreksi)
+    ensureTilesBroken({{x = tx, y = ty}}, layer)
 
     -- ⚡ Instant vacuum seketika balok pecah (mencegah penumpukan)
     if state.autoClaim then
@@ -5793,6 +4375,7 @@ local function startPnBWorker()
 end
 
 startRejoinWatchdog = function()
+    if genv.AutoRejoin_Active then return end -- sudah ditangani modul Rejoin (hindari dua sistem rejoin)
     if state.rejoinThread then
         task.cancel(state.rejoinThread)
         state.rejoinThread = nil
@@ -6859,10 +5442,8 @@ do
         -- ---------- AUTO REJOIN ----------
         local rejoinToggleBtn = mk("TextButton", scrollFrame, {Size = UDim2.new(1, 0, 0, 24), TextSize = 10}, 6)
         rejoinStatusLabel = mk("TextLabel", scrollFrame, {Size = UDim2.new(1, 0, 0, 14), TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd})
-        rejoinToggleBtn.Visible = false
-        rejoinStatusLabel.Visible = false
         local function updateRejoinUI()
-            rejoinToggleBtn.Text = state.autoRejoinWorld and "🔄 Auto Rejoin & Resume: ON" or "🔄 Auto Rejoin & Resume: OFF"
+            rejoinToggleBtn.Text = genv.AutoRejoin_Active and "🔄 Auto Rejoin: dikelola tab Rejoin" or (state.autoRejoinWorld and "🔄 Auto Rejoin & Resume: ON" or "🔄 Auto Rejoin & Resume: OFF")
             rejoinToggleBtn.BackgroundColor3 = state.autoRejoinWorld and Color3.fromRGB(38, 166, 91) or T.btn
             rejoinToggleBtn.TextColor3 = state.autoRejoinWorld and T.white or T.text
             rejoinStatusLabel.Text = string.format("World: %s | warp Door -> Stand", state.savedWorldName or "---")
@@ -6871,7 +5452,7 @@ do
         updateRejoinUI()
         rejoinToggleBtn.MouseButton1Click:Connect(function()
             elevate()
-            state.autoRejoinWorld = false
+            state.autoRejoinWorld = not state.autoRejoinWorld
             local wName = getCurrentWorldName()
             if wName and #wName > 0 then state.savedWorldName = wName end
             updateRejoinUI()
@@ -7101,7 +5682,7 @@ end, function(t: any)
     if t.direction == "Kiri" or t.direction == "Kanan" then state.direction = t.direction end
     if type(t.mode) == "string" then state.mode = t.mode end
     if tonumber(t.punchDelay) then state.punchDelay = math.clamp(tonumber(t.punchDelay) :: number, 0.06, 0.40) end
-    state.autoRejoinWorld = false -- dikelola oleh tab Auto Rejoin terintegrasi
+    if type(t.autoRejoinWorld) == "boolean" and not genv.AutoRejoin_Active then state.autoRejoinWorld = t.autoRejoinWorld end
     if t.stockSide == "Kiri" or t.stockSide == "Kanan" then state.stockSide = t.stockSide end
     -- world tujuan auto-rejoin (dipakai saat disconnect / script jalan lagi lewat autoexecute)
     if type(t.worldName) == "string" and #t.worldName > 0 then
@@ -7165,7 +5746,6 @@ end, function(t: any)
 end)
 
 genv.PnB_Cleanup = function()
-    if genv.PnB_ConfigManager_Cleanup then pcall(genv.PnB_ConfigManager_Cleanup) end
     state.autoPnB = false
     state.autoClaim = false
     state.autoRejoinWorld = false
@@ -7208,7 +5788,7 @@ end
 shared.PnB_Cleanup = genv.PnB_Cleanup
 
 -- Inisialisasi otomatis Rejoin Watchdog jika autoRejoinWorld aktif
-if false and state.autoRejoinWorld and startRejoinWatchdog then
+if state.autoRejoinWorld and startRejoinWatchdog then
     task.spawn(function()
         task.wait(1.0)
         startRejoinWatchdog()
@@ -7221,35 +5801,20 @@ startClaimWorker()
 task.spawn(vacuumNearbyDrops)
 
 print("[PnB] Put and Break & Auto Claim (Pro V7.1 - Clean & Pure Engine) siap digunakan!")
+end})
 
+Hub.define("Rejoin", {order = 2, icon = "🔄", label = "Auto Rejoin", sub = "Rejoin & posisi", short = "Rejoin", theme = false, autoInit = true, init = function(Hub, page)
 -- =========================================================================
--- 💾 PER-WORLD CONFIG GUARDIAN (dari pnb_config_manager.luau)
--- =========================================================================
--- =========================================================================
--- 💾 PnB PERSISTENT CONFIG GUARDIAN & BYTENET AUTO-HEALER (ULTRA PRO V2.1)
+-- 🔄 AUTO REJOIN & POSITION GUARDIAN (ULTRA PRO V1.0)
 -- Game: Growblox (Place ID: 112863874972771)
+-- Fitur: 
+--   1. 🛡️ Bulletproof Anti-AFK (Bypass 20-Menit Roblox Idle Kick)
+--   2. 💾 Persistent Pos & World Saver (Simpan ke disk & memory)
+--   3. 🚪 World Kick Watchdog (Auto-warp kembali saat ditendang ke MenuGui)
+--   4. ⚡ Roblox Disconnect Watchdog (Auto-reconnect via TeleportService)
+--   5. 🚶 Auto Walk to Last Position (Jalan dari Door/Spawn ke koordinat terakhir)
+--   6. 🤖 Auto-Resume PnB / Automation Scripts saat tiba di posisi
 -- =========================================================================
--- Perbaikan Utama:
---   1. 🛡️ Safe ByteNet Healer:
---      Memulihkan upvalue buffer writer ByteNet hanya jika diperlukan tanpa overhead per-frame.
---      Memverifikasi instance RemoteEvent agar tidak pernah salah mengubah closure Heartbeat lain.
---   2. 🧱 6-Tile / Custom Mode Fix (Anti-Out of Bounds & Anti-Reset):
---      Menggunakan mode "Custom" murni (BUKAN "6-Block" bawaan yang memaksa tile dx=2 keluar batas world x>=100).
---      Membersihkan tile yang keluar batas agar canBuildAt() 100% lolos dan PnB langsung jalan lancar!
---   3. 💾 Auto-Save & Auto-Restore per-World yang akurat ke disk.
--- =========================================================================
-
-if not game:IsLoaded() then
-    game.Loaded:Wait()
-end
-local GROWBLOX_UNIVERSE_ID = 10773501077
-local GROWBLOX_PLACE_IDS: { [number]: boolean } = {
-    [112863874972771] = true,
-    [113448687145837] = true,
-}
-if game.GameId ~= GROWBLOX_UNIVERSE_ID and not GROWBLOX_PLACE_IDS[game.PlaceId] then
-    return
-end
 
 local set_id = (setthreadidentity or setidentity or function(_) end) :: any
 local function elevate()
@@ -7258,19 +5823,56 @@ end
 elevate()
 
 local genv = getgenv() :: any
-if genv.PnB_ConfigManager_Cleanup then
-    pcall(genv.PnB_ConfigManager_Cleanup)
+if genv.AutoRejoin_Cleanup then
+    pcall(genv.AutoRejoin_Cleanup)
+elseif shared.AutoRejoin_Cleanup then
+    pcall(shared.AutoRejoin_Cleanup)
 end
 
-local HttpService = game:GetService("HttpService")
-local RunService = game:GetService("RunService")
-local Players = game:GetService("Players")
-local lp = Players.LocalPlayer or Players:GetPlayers()[1]
+-- 🔗 Modul ini menggantikan watchdog auto-rejoin bawaan PnB (mencegah dua sistem rejoin berebut)
+genv.AutoRejoin_Active = true
+do
+    local pst0 = genv.PnB_State
+    if pst0 then
+        if pst0.rejoinThread then pcall(task.cancel, pst0.rejoinThread); pst0.rejoinThread = nil end
+        pst0.autoRejoinWorld = false
+        if pst0.refreshRejoin then pcall(pst0.refreshRejoin) end
+    end
+end
 
-local CONFIG_FILE = "pnb_world_configs.json"
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local CoreGui = game:GetService("CoreGui")
+local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
+
+local lp = Players.LocalPlayer
+while not lp do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    lp = Players.LocalPlayer
+end
+local getconns = (getconnections :: any)
+
+local function sendKeySafe(key: Enum.KeyCode, isDown: boolean)
+    elevate()
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(isDown, key, false, game)
+    end)
+end
+
+local function safeGetUpvalue(fn: any, index: number): any
+    if typeof(fn) ~= "function" then return nil end
+    if islclosure and not islclosure(fn) then return nil end
+    local ok, val = pcall(debug.getupvalue, fn, index)
+    if ok then return val end
+    return nil
+end
 
 -- =========================================================================
--- 🛡️ 1. SAFE & BULLETPROOF BYTENET AUTO-HEALER
+-- 🛡️ BULLETPROOF BYTENET GUARDIAN & AUTO-HEALER
 -- =========================================================================
 local function createDefaultWriter()
     return {cursor = 0, size = 256, references = {}, buff = buffer.create(256)}
@@ -7278,48 +5880,12 @@ end
 
 local function healByteNet(): boolean
     local healed = false
-    elevate()
-
-    -- 🌟 LAPIS 1: Scan Heartbeat connection milik ByteNet secara spesifik
-    if getconnections and RunService then
-        pcall(function()
-            local ok, hConns = pcall(getconnections, RunService.Heartbeat)
-            if ok and type(hConns) == "table" then
-                for _, conn in ipairs(hConns) do
-                    local fn = conn.Function or (conn.State and conn.State.Function)
-                    if fn and typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                        local okInfo, info = pcall(debug.getinfo, fn)
-                        local nups = (okInfo and info and info.nups) or 0
-                        if nups >= 4 then
-                            -- Pastikan ini benar-benar closure ByteNet (upvalue 2 adalah RemoteEvent)
-                            local ok2, u2 = pcall(debug.getupvalue, fn, 2)
-                            if ok2 and typeof(u2) == "Instance" and (u2:IsA("RemoteEvent") or u2:IsA("UnreliableRemoteEvent")) then
-                                local ok1, u1 = pcall(debug.getupvalue, fn, 1)
-                                if ok1 and (u1 == nil or type(u1) ~= "table" or rawget(u1, "cursor") == nil) then
-                                    pcall(debug.setupvalue, fn, 1, createDefaultWriter())
-                                    healed = true
-                                end
-
-                                local ok3, u3 = pcall(debug.getupvalue, fn, 3)
-                                if ok3 and (u3 == nil or type(u3) ~= "table" or rawget(u3, "cursor") == nil) then
-                                    pcall(debug.setupvalue, fn, 3, createDefaultWriter())
-                                    healed = true
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end)
-    end
-
-    -- 🌟 LAPIS 2: Scan Modul ByteNet Table via getgc(true)
     if getgc then
         pcall(function()
             local gcs = getgc(true)
             if type(gcs) == "table" then
                 for _, t in ipairs(gcs) do
-                    if type(t) == "table" and type(rawget(t, "sendReliable")) == "function" and type(rawget(t, "sendUnreliable")) == "function" then
+                    if type(t) == "table" and type(rawget(t, "sendReliable")) == "function" and type(rawget(t, "sendUnreliable")) == "function" and type(rawget(t, "start")) == "function" then
                         local sr = rawget(t, "sendReliable")
                         local su = rawget(t, "sendUnreliable")
 
@@ -7341,7 +5907,7 @@ local function healByteNet(): boolean
                             local origSU = su
 
                             t.sendReliable = function(a1, a2, a3)
-                                local okCall, err = pcall(origSR, a1, a2, a3)
+                                local okCall, _ = pcall(origSR, a1, a2, a3)
                                 if not okCall then
                                     local okU, curU = pcall(debug.getupvalue, origSR, 1)
                                     if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
@@ -7352,7 +5918,7 @@ local function healByteNet(): boolean
                             end
 
                             t.sendUnreliable = function(a1, a2, a3)
-                                local okCall, err = pcall(origSU, a1, a2, a3)
+                                local okCall, _ = pcall(origSU, a1, a2, a3)
                                 if not okCall then
                                     local okU, curU = pcall(debug.getupvalue, origSU, 1)
                                     if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
@@ -7368,430 +5934,1638 @@ local function healByteNet(): boolean
             end
         end)
     end
-
     return healed
 end
 
-pcall(healByteNet)
+healByteNet()
 
 -- =========================================================================
--- 📂 2. FUNGSI DISK IO (readfile / writefile)
+-- 💾 PERSISTENT CONFIG & POSITION STORAGE (Disk + Memory)
 -- =========================================================================
-local function loadAllConfigsFromDisk(): {[string]: any}
+local LEGACY_CONFIG_FILE = "growblox_last_pos.json"
+local safePlayerName = string.gsub((lp and lp.Name) or "default", "[^%w_%-]", "")
+if #safePlayerName == 0 then safePlayerName = "default" end
+local CONFIG_FILE = "growblox_last_pos_" .. safePlayerName .. ".json"
+
+local state = {
+    enabled = true,
+    antiAFK = true,
+    autoResumePnB = true,
+    autoResumeClaim = true,
+    autoStartCollectScript = true,
+    pinnedPos = false,
+    saveToDisk = true,
+    currentWorld = "",
+    targetWorld = "",
+    lastX = 0,
+    lastY = 0,
+    isRejoining = false,
+    isWalking = false,
+    rejoinCount = 0,
+    outsideSeconds = 0,
+    statusText = "Memantau World",
+    lastRejoinAt = 0,
+    serverTeleportingUntil = 0,
+    warpInFlight = false,
+    warpInFlightStartedAt = 0,
+    lastSavedAt = 0,
+    lastSavedTarget = "",
+    connections = {} :: { RBXScriptConnection },
+    watchdogThread = nil :: any,
+    afkThread = nil :: any,
+}
+
+local function saveConfigToDisk()
+    if not state.saveToDisk then return end
     elevate()
-    if readfile and isfile and isfile(CONFIG_FILE) then
-        local ok, content = pcall(readfile, CONFIG_FILE)
-        if ok and type(content) == "string" and #content > 2 then
-            local okJson, data = pcall(HttpService.JSONDecode, HttpService, content)
-            if okJson and type(data) == "table" then
-                return data
-            end
+    pcall(function()
+        if writefile then
+            local data = {
+                targetWorld = state.targetWorld,
+                lastX = state.lastX,
+                lastY = state.lastY,
+                autoResumePnB = state.autoResumePnB,
+                autoResumeClaim = state.autoResumeClaim,
+                autoStartCollectScript = state.autoStartCollectScript,
+                pinnedPos = state.pinnedPos,
+                antiAFK = state.antiAFK,
+                rejoinCount = state.rejoinCount,
+                savedAt = os.time(),
+            }
+            writefile(CONFIG_FILE, HttpService:JSONEncode(data))
         end
-    end
-    return {}
+    end)
 end
 
-local function saveAllConfigsToDisk(configs: {[string]: any})
+local function loadConfigFromDisk()
     elevate()
-    if writefile then
-        pcall(function()
-            local jsonStr = HttpService:JSONEncode(configs)
-            writefile(CONFIG_FILE, jsonStr)
+    pcall(function()
+        if isfile and readfile then
+            local pathToRead: string? = nil
+            if isfile(CONFIG_FILE) then
+                pathToRead = CONFIG_FILE
+            elseif isfile(LEGACY_CONFIG_FILE) then
+                pathToRead = LEGACY_CONFIG_FILE
+            end
+            if not pathToRead then return end
+            local raw = readfile(pathToRead)
+            local data = HttpService:JSONDecode(raw)
+            if data and type(data) == "table" then
+                if data.targetWorld and #data.targetWorld > 0 then
+                    state.targetWorld = data.targetWorld
+                end
+                if type(data.lastX) == "number" then state.lastX = math.floor(data.lastX) end
+                if type(data.lastY) == "number" then state.lastY = math.floor(data.lastY) end
+                if data.autoResumePnB ~= nil then state.autoResumePnB = data.autoResumePnB end
+                if data.autoResumeClaim ~= nil then state.autoResumeClaim = data.autoResumeClaim end
+                if data.autoStartCollectScript ~= nil then state.autoStartCollectScript = data.autoStartCollectScript end
+                if data.pinnedPos ~= nil then state.pinnedPos = data.pinnedPos end
+                if data.antiAFK ~= nil then state.antiAFK = data.antiAFK end
+                if type(data.rejoinCount) == "number" then state.rejoinCount = data.rejoinCount end
+            end
+        end
+    end)
+end
+loadConfigFromDisk()
+
+-- Sinkronkan dengan genv PnB jika sudah ada
+if genv.PnB_SavedWorld and #genv.PnB_SavedWorld > 0 and (not state.targetWorld or #state.targetWorld == 0) then
+    state.targetWorld = genv.PnB_SavedWorld
+end
+if not state.pinnedPos then
+    if genv.PnB_State and genv.PnB_State.standPos and state.lastX == 0 and state.lastY == 0 then
+        state.lastX = genv.PnB_State.standPos.x
+        state.lastY = genv.PnB_State.standPos.y
+    elseif genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and state.lastX == 0 and state.lastY == 0 then
+        state.lastX = genv.AutoBreakCustom.StandPos.x
+        state.lastY = genv.AutoBreakCustom.StandPos.y
+    end
+end
+
+-- =========================================================================
+-- 🛡️ BULLETPROOF ANTI-AFK ENGINE (Bypass 20-Minute Idle Kick)
+-- =========================================================================
+-- 1. Nonaktifkan semua koneksi internal Roblox pada event Idled
+local function disableRobloxIdled()
+    elevate()
+    pcall(function()
+        local player = lp or Players.LocalPlayer or Players:GetPlayers()[1]
+        if player and player.Idled and getconns then
+            for _, conn in ipairs(getconns(player.Idled)) do
+                if conn.Disable then
+                    conn:Disable()
+                elseif conn.Disconnect then
+                    conn:Disconnect()
+                end
+            end
+        end
+    end)
+end
+disableRobloxIdled()
+
+-- Hook event Idled jika Roblox menambahkan listener baru
+pcall(function()
+    local player = lp or Players.LocalPlayer or Players:GetPlayers()[1]
+    if player and player.Idled then
+        player.Idled:Connect(function()
+            elevate()
+            disableRobloxIdled()
+            pcall(function()
+                VirtualUser:CaptureController()
+                local cam = workspace.CurrentCamera
+                local cf = cam and cam.CFrame or CFrame.new()
+                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                task.wait(0.04)
+                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+            end)
         end)
     end
-end
+end)
+
+-- 2. Heartbeat Anti-AFK Aktif: Simulasi input berkala setiap 15 detik
+state.afkThread = task.spawn(function()
+    while true do
+        task.wait(15)
+        if state.antiAFK then
+            elevate()
+            disableRobloxIdled()
+            pcall(function()
+                VirtualUser:CaptureController()
+                local cam = workspace.CurrentCamera
+                local cf = cam and cam.CFrame or CFrame.new()
+                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                task.wait(0.03)
+                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+            end)
+            pcall(function()
+                VirtualInputManager:SendMouseMoveEvent(0, 0, game)
+            end)
+            -- Micro-twitch hanya saat bot sedang idle / tidak rejoining
+            if not state.isRejoining and not state.isWalking then
+                local pnbState = genv.PnB_State
+                if not pnbState or (not pnbState.autoPnB and not pnbState.isRelocating) then
+                    pcall(function()
+                        sendKeySafe(Enum.KeyCode.D, true)
+                        task.wait(0.02)
+                        sendKeySafe(Enum.KeyCode.D, false)
+                        task.wait(0.01)
+                        sendKeySafe(Enum.KeyCode.A, true)
+                        task.wait(0.02)
+                        sendKeySafe(Enum.KeyCode.A, false)
+                    end)
+                end
+            end
+        end
+    end
+end)
 
 -- =========================================================================
--- 🌍 3. DETEKSI NAMA WORLD SAAT INI
+-- ⚡ ROBLOX DISCONNECT WATCHDOG (TeleportService Auto-Reconnect)
 -- =========================================================================
-local lastKnownValidWorld = "DEFAULT"
-
-local function getCurrentWorldName(): string
+local function setupRobloxErrorPromptWatchdog()
     elevate()
-    if genv.PnB_SavedWorld and type(genv.PnB_SavedWorld) == "string" and #genv.PnB_SavedWorld > 0 then
-        local w = string.upper(genv.PnB_SavedWorld)
-        if w ~= "MENU" and w ~= "DEFAULT" then
-            lastKnownValidWorld = w
-            return w
+    local teleporting = false
+    pcall(function()
+        local function isRealDisconnect(): boolean
+            local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
+            local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
+            if overlay and overlay:FindFirstChild("ErrorPrompt") then
+                return true
+            end
+            local okCode, errCode = pcall(function() return GuiService:GetErrorCode() end)
+            if okCode and errCode ~= nil and errCode ~= Enum.ConnectionError.OK then
+                return true
+            end
+            return false
         end
-    end
-    if genv.PnB_State and genv.PnB_State.savedWorldName and #genv.PnB_State.savedWorldName > 0 then
-        local w = string.upper(genv.PnB_State.savedWorldName)
-        if w ~= "MENU" and w ~= "DEFAULT" then
-            lastKnownValidWorld = w
-            return w
-        end
-    end
 
-    local pGui = lp and lp:FindFirstChild("PlayerGui")
-    if pGui then
-        local gGui = pGui:FindFirstChild("GameGui")
-        if gGui then
-            local topBar = gGui:FindFirstChild("TopBar") or gGui:FindFirstChild("Top") or gGui:FindFirstChild("Bar")
-            if topBar then
-                local wNameObj = topBar:FindFirstChild("WorldName") or topBar:FindFirstChild("World")
-                if wNameObj and wNameObj:IsA("TextLabel") and #wNameObj.Text > 0 then
-                    local cleanName = string.gsub(wNameObj.Text, "%s+", "")
-                    cleanName = string.gsub(cleanName, "`%S", "")
-                    if #cleanName > 0 and cleanName ~= "MENU" and cleanName ~= "DEFAULT" then
-                        lastKnownValidWorld = string.upper(cleanName)
-                        return lastKnownValidWorld
+        local function onDisconnected(fromErrorPrompt: boolean)
+            -- Jangan ganggu teleport antar-server yang dipicu oleh Growblox enterWorld(tp=true)!
+            if os.clock() < state.serverTeleportingUntil then
+                if not fromErrorPrompt then
+                    return
+                end
+                task.spawn(function()
+                    elevate()
+                    while os.clock() < state.serverTeleportingUntil do
+                        task.wait(0.5)
+                    end
+                    if isRealDisconnect() then
+                        onDisconnected(true)
+                    end
+                end)
+                return
+            end
+            if teleporting then return end
+            teleporting = true
+            task.spawn(function()
+                elevate()
+                if not fromErrorPrompt then
+                    task.wait(2.5)
+                    if os.clock() < state.serverTeleportingUntil or not isRealDisconnect() then
+                        teleporting = false
+                        return
+                    end
+                end
+                saveConfigToDisk()
+                print("[AutoRejoin] Roblox Disconnect terdeteksi! Menyimpan posisi & mencoba reconnect...")
+                task.wait(1.5)
+                local ok, err = pcall(function()
+                    TeleportService:Teleport(game.PlaceId, lp)
+                end)
+                if not ok then
+                    warn("[AutoRejoin] Teleport gagal: " .. tostring(err))
+                    task.delay(4.0, function() teleporting = false end)
+                end
+            end)
+        end
+
+        -- Pantau CoreGui promptOverlay
+        local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
+        if promptGui then
+            local overlay = promptGui:FindFirstChild("promptOverlay")
+            if overlay then
+                table.insert(state.connections, overlay.ChildAdded:Connect(function(child)
+                    if child.Name == "ErrorPrompt" then
+                        onDisconnected(true)
+                    end
+                end))
+                if overlay:FindFirstChild("ErrorPrompt") then
+                    onDisconnected(true)
+                end
+            end
+        end
+
+        -- Pantau GuiService ErrorMessageChanged
+        table.insert(state.connections, GuiService.ErrorMessageChanged:Connect(function(msg)
+            if msg and #msg > 0 then
+                onDisconnected(false)
+            end
+        end))
+
+        -- Jika teleport Growblox (tp=true) gagal, langsung buka kunci retry agar tidak menunggu 20s di WorldPicker
+        table.insert(state.connections, TeleportService.TeleportInitFailed:Connect(function(_, tpResult, errMsg)
+            warn(string.format("[AutoRejoin] TeleportInitFailed (%s): %s", tostring(tpResult), tostring(errMsg)))
+            state.serverTeleportingUntil = 0
+            teleporting = false
+        end))
+    end)
+end
+pcall(setupRobloxErrorPromptWatchdog)
+
+-- =========================================================================
+-- 🌍 GROWBLOX ENGINE RESOLVER & NAVIGATION
+-- =========================================================================
+local World: any = nil
+local App: any = nil
+local MenuUI: any = nil
+local lastGcScan = 0
+
+local function resolveMenuUI(): any
+    if App and type(App) == "table" and type(App.menuUI) == "table" then
+        MenuUI = App.menuUI
+        return MenuUI
+    end
+    if MenuUI and type(MenuUI) == "table" and (MenuUI.layers or MenuUI.enter) then
+        return MenuUI
+    end
+    if type(filtergc) == "function" then
+        local okM, foundMenu = pcall(filtergc :: any, "table", { Keys = { "layers", "openPicker", "enter" } }, true)
+        if okM and type(foundMenu) == "table" then
+            MenuUI = foundMenu
+            return MenuUI
+        end
+    end
+    return nil
+end
+
+local function resolveAppContext(): any
+    if App and type(App) == "table" and (App.inv or App.Items or App.world or App.enterWorld) then
+        return App
+    end
+    if type(filtergc) == "function" then
+        local okF, foundApp = pcall(filtergc :: any, "table", { Keys = { "world", "enterWorld" } }, true)
+        if okF and type(foundApp) == "table" then
+            App = foundApp
+            return App
+        end
+    end
+    local probeFns: { any } = {}
+    if World then
+        probeFns = {
+            World.enter,
+            World.backpackNow,
+            World.takeDrop,
+            World.drawWeather,
+            World.spliceSeed,
+            World.displayPut,
+            World.goTo,
+        }
+    end
+    local mUI = MenuUI or resolveMenuUI()
+    if mUI and type(mUI.enter) == "function" then
+        table.insert(probeFns, mUI.enter)
+    end
+    for _, fn in ipairs(probeFns) do
+        if type(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+            for i = 1, 10 do
+                local u = safeGetUpvalue(fn, i)
+                if type(u) == "table" and (u.inv or u.Items or u.world or u.enterWorld) then
+                    App = u
+                    return App
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function findWorldFromAnySource(): any
+    if World and type(World) == "table" and (rawget(World, "goTo") or rawget(World, "enter")) then
+        return World
+    end
+    local app = resolveAppContext()
+    if app and type(app.world) == "table" then
+        World = app.world
+        return World
+    end
+    if type(filtergc) == "function" then
+        local okF, foundW = pcall(filtergc :: any, "table", { Keys = { "goTo", "touchBlocks" } }, true)
+        if okF and type(foundW) == "table" then
+            World = foundW
+            return World
+        end
+    end
+    if getconnections and RunService then
+        local ok, rConns = pcall(getconnections, RunService.RenderStepped)
+        if ok and rConns then
+            for _, c in ipairs(rConns) do
+                local fn = c.Function
+                if fn and typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okInfo, info = pcall(debug.getinfo, fn)
+                    local nups = (okInfo and info and info.nups) or 0
+                    for i = 1, nups do
+                        local up = safeGetUpvalue(fn, i)
+                        if type(up) == "table" and rawget(up, "goTo") and (rawget(up, "touchBlocks") or rawget(up, "enter") or (rawget(up, "fg") and rawget(up, "bg"))) then
+                            World = up
+                            return World
+                        end
                     end
                 end
             end
         end
     end
-
-    if getgc then
-        local ok, gcs = pcall(getgc, true)
-        if ok and type(gcs) == "table" then
-            for _, v in ipairs(gcs) do
-                if type(v) == "table" and rawget(v, "fg") and rawget(v, "bg") and rawget(v, "name") then
-                    local nameStr = tostring(rawget(v, "name"))
-                    if #nameStr > 0 and nameStr ~= "nil" and nameStr ~= "Menu" and nameStr ~= "DEFAULT" then
-                        lastKnownValidWorld = string.upper(nameStr)
-                        return lastKnownValidWorld
-                    end
+    -- Fallback paling akhir (di-throttle agar tidak pernah lag)
+    if getgc and (os.clock() - lastGcScan) >= 15 then
+        lastGcScan = os.clock()
+        local ok, gcList = pcall(getgc :: any, true)
+        if ok and type(gcList) == "table" then
+            for _, v in ipairs(gcList) do
+                if type(v) == "table" and rawget(v, "goTo") and rawget(v, "touchBlocks") then
+                    World = v
+                    return World
                 end
             end
         end
     end
-
-    return lastKnownValidWorld
+    return nil
 end
 
--- =========================================================================
--- 🔄 4. INJEKSI AWAL KE genv.AutoBreakCustom
--- =========================================================================
-local function injectIntoAutoBreakCustom(worldName: string)
-    local allConfigs = loadAllConfigsFromDisk()
-    local cfg = allConfigs[worldName] or allConfigs["__last"] or allConfigs["DEFAULT"]
-    if not cfg then return end
+World = findWorldFromAnySource()
 
-    genv.AutoBreakCustom = genv.AutoBreakCustom or {}
+local currentWorldFn: any = nil
+local enterWorldFn: any = nil
+local menuEnterFn: any = nil
+local warpFn: any = nil
+local lastFnScan = 0
 
-    if cfg.standPos and type(cfg.standPos.x) == "number" and type(cfg.standPos.y) == "number" then
-        genv.AutoBreakCustom.StandPos = { x = cfg.standPos.x, y = cfg.standPos.y }
+local function resolveWorldNavFunctions()
+    local app = resolveAppContext()
+    if app then
+        if type(app.enterWorld) == "function" and not enterWorldFn then
+            enterWorldFn = app.enterWorld
+        elseif app.world and type(app.world.enter) == "function" and not enterWorldFn then
+            enterWorldFn = app.world.enter
+        end
+        if app.menuUI and type(app.menuUI.enter) == "function" and not menuEnterFn then
+            menuEnterFn = app.menuUI.enter
+        end
     end
-    if cfg.stockPos and type(cfg.stockPos.x) == "number" and type(cfg.stockPos.y) == "number" then
-        genv.AutoBreakCustom.StockPos = { x = cfg.stockPos.x, y = cfg.stockPos.y }
+    local mUI = resolveMenuUI()
+    if mUI and type(mUI.enter) == "function" and not menuEnterFn then
+        menuEnterFn = mUI.enter
     end
-    if cfg.seedDropPos and type(cfg.seedDropPos.x) == "number" and type(cfg.seedDropPos.y) == "number" then
-        genv.AutoBreakCustom.SeedDropPos = { x = cfg.seedDropPos.x, y = cfg.seedDropPos.y }
+    if currentWorldFn and enterWorldFn and menuEnterFn then return end
+
+    if type(filtergc) == "function" then
+        if not enterWorldFn then
+            local okE, fnE = pcall(filtergc :: any, "function", { Name = "enterWorld" }, true)
+            if okE and type(fnE) == "function" then enterWorldFn = fnE end
+        end
+        if not currentWorldFn then
+            local okC, fnC = pcall(filtergc :: any, "function", { Name = "currentWorld" }, true)
+            if okC and type(fnC) == "function" then currentWorldFn = fnC end
+        end
+        if currentWorldFn and enterWorldFn and menuEnterFn then return end
     end
-    if cfg.targetSeedId then
-        genv.AutoBreakCustom.TargetSeedID = tostring(cfg.targetSeedId)
+
+    if getgc and (os.clock() - lastFnScan) >= 10 then
+        lastFnScan = os.clock()
+        local ok, objs = pcall(getgc :: any, false)
+        if ok and type(objs) == "table" then
+            for _, fn in ipairs(objs) do
+                if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okI, info = pcall(debug.getinfo, fn)
+                    local name = okI and info and info.name
+                    if name == "currentWorld" and not currentWorldFn then currentWorldFn = fn end
+                    if name == "enterWorld" and not enterWorldFn then enterWorldFn = fn end
+                    if name == "warp" and not warpFn then warpFn = fn end
+                end
+                if currentWorldFn and enterWorldFn and warpFn then break end
+            end
+        end
+    end
+end
+pcall(resolveWorldNavFunctions)
+
+local function sanitizeWorldName(name: string?): string
+    if not name or type(name) ~= "string" then return "" end
+    local cleaned = string.gsub(string.upper(name), "[^A-Z0-9]", "")
+    return string.sub(cleaned, 1, 24)
+end
+
+local function isMenuPickerVisible(): boolean
+    local mUI = resolveMenuUI()
+    if mUI and type(mUI.layers) == "table" then
+        local wpLayer = mUI.layers.WorldPicker
+        if wpLayer and wpLayer:IsA("GuiObject") and wpLayer.Visible == true then
+            return true
+        end
+        local mLayer = mUI.layers.Menu
+        if mLayer and mLayer:IsA("GuiObject") and mLayer.Visible == true then
+            return true
+        end
+    end
+    local pGui = lp:FindFirstChild("PlayerGui")
+    if not pGui then return false end
+    local mGui = pGui:FindFirstChild("MenuGui")
+    if not mGui or (mGui :: any).Enabled ~= true then return false end
+    local mFrame = mGui:FindFirstChild("Menu")
+    if mFrame and mFrame:IsA("GuiObject") and mFrame.Visible == true then
+        return true
+    end
+    local wpFrame = mGui:FindFirstChild("WorldPicker")
+    if wpFrame and wpFrame:IsA("GuiObject") and wpFrame.Visible == true then
+        return true
+    end
+    return false
+end
+
+local function closeMenuOverlays()
+    local pGui = lp:FindFirstChild("PlayerGui")
+    local mGui = pGui and pGui:FindFirstChild("MenuGui")
+    if mGui then
+        for _, layerName in ipairs({"WorldPicker", "Menu", "Options", "Gazette", "Notice", "Warning"}) do
+            local frame = mGui:FindFirstChild(layerName)
+            if frame and frame:IsA("GuiObject") and frame.Visible then
+                frame.Visible = false
+            end
+        end
+    end
+    local mUI = resolveMenuUI()
+    if mUI and type(mUI.layers) == "table" then
+        for _, layerName in ipairs({"WorldPicker", "Menu", "Options", "Gazette", "Notice", "Warning"}) do
+            local layerObj = mUI.layers[layerName]
+            if layerObj and layerObj:IsA("GuiObject") and layerObj.Visible then
+                layerObj.Visible = false
+            end
+        end
+    end
+    if mUI and type(mUI.enterFailed) == "function" then
+        pcall(mUI.enterFailed, "")
+    end
+    if mUI and type(mUI.closeDialogs) == "function" then
+        pcall(mUI.closeDialogs)
+    end
+    local app = resolveAppContext()
+    if app then
+        if app.invUI and app.invUI.screen then
+            pcall(function() app.invUI.screen.Enabled = true end)
+        end
+        if app.chat and type(app.chat.setShown) == "function" then
+            pcall(app.chat.setShown, true)
+        end
+        if app.mobile and type(app.mobile.setShown) == "function" then
+            pcall(app.mobile.setShown, true)
+        end
     end
 end
 
--- =========================================================================
--- ⚡ 5. APLIKASIKAN CONFIG KE GUI & STATE PnB SECARA LIVE
--- =========================================================================
-local function countActiveCustomTiles(tiles: {[string]: any}?): number
-    if not tiles or type(tiles) ~= "table" then return 0 end
-    local count = 0
-    for _, v in pairs(tiles) do
-        if v == true then count = count + 1 end
+local function isPlayerInWorld(): boolean
+    local app = resolveAppContext()
+    if app and app.exiting ~= nil then
+        return false
     end
-    return count
+
+    if isMenuPickerVisible() then
+        return false
+    end
+
+    if app and app.world and type(app.world.name) == "string" then
+        return #app.world.name > 0
+    end
+
+    local w = findWorldFromAnySource()
+    if w and type(w.name) == "string" then
+        return #w.name > 0
+    end
+
+    if currentWorldFn then
+        local ok, wName = pcall(function() return currentWorldFn() end)
+        if ok and type(wName) == "string" then
+            return #wName > 0
+        end
+    end
+
+    return false
 end
 
-local function applyConfigToPnB(worldName: string): boolean
-    local allConfigs = loadAllConfigsFromDisk()
-    local cfg = allConfigs[worldName] or allConfigs["__last"] or allConfigs["DEFAULT"]
-    if not cfg then return false end
+local function getCurrentWorldName(): string?
+    local app = resolveAppContext()
+    if app and app.world and type(app.world.name) == "string" and #app.world.name > 0 then
+        return app.world.name
+    end
+    local w = World or findWorldFromAnySource()
+    if w and type(w.name) == "string" and #w.name > 0 then return w.name end
+    resolveWorldNavFunctions()
+    if currentWorldFn then
+        local ok, wName = pcall(function() return currentWorldFn() end)
+        if ok and type(wName) == "string" and #wName > 0 then return wName end
+    end
+    return nil
+end
 
-    local acts = genv.PnB_Actions
-    local st = genv.PnB_State
-    if not acts or not st then return false end
+local function getLivePos(): (number, number)
+    local app = resolveAppContext()
+    if app and type(app.px) == "number" and type(app.py) == "number" then
+        return app.px, app.py
+    end
+    if World and World.goTo then
+        local ok, v = pcall(safeGetUpvalue, World.goTo, 1)
+        if ok and type(v) == "table" and type(rawget(v, "px")) == "number" and type(rawget(v, "py")) == "number" then
+            return rawget(v, "px") :: number, rawget(v, "py") :: number
+        end
+    end
+    local char = lp and lp.Character
+    local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+    if hrp then
+        return hrp.Position.X / 4, hrp.Position.Y / 4
+    end
+    return state.lastX + 0.50, state.lastY + 0.50
+end
 
+local function fireGuiButton(btn: GuiButton)
+    pcall(function()
+        if type(firesignal) == "function" then
+            firesignal(btn.MouseButton1Click)
+            firesignal(btn.Activated)
+        end
+    end)
+    if type(getconnections) == "function" then
+        for _, sig in ipairs({btn.MouseButton1Click, btn.Activated}) do
+            local ok, conns = pcall(getconnections, sig)
+            if ok and type(conns) == "table" then
+                for _, conn in ipairs(conns) do
+                    pcall(function() conn:Fire() end)
+                end
+            end
+        end
+    end
+end
+
+local function tryWorldPickerUI(cleanTarget: string): boolean
+    local triggered = false
+    pcall(function()
+        local pGui = lp:FindFirstChild("PlayerGui")
+        local mGui = pGui and pGui:FindFirstChild("MenuGui")
+        if not mGui then return end
+
+        -- Tutup Gazette / Notice / Options yang mungkin menutupi WorldPicker saat masuk lobby
+        for _, overlayName in ipairs({"Gazette", "Notice", "Warning", "Options", "Menu"}) do
+            local ov = mGui:FindFirstChild(overlayName)
+            if ov and ov:IsA("GuiObject") and ov.Visible then
+                ov.Visible = false
+            end
+        end
+
+        local mUI = resolveMenuUI()
+        if mUI and type(mUI.enterFailed) == "function" then
+            -- Reset debounce lock (u572) jika sebelumnya tersangkut saat teleport/gagal
+            pcall(mUI.enterFailed, "")
+        end
+
+        local wp = mGui:FindFirstChild("WorldPicker")
+        if not wp or not wp:IsA("GuiObject") or not wp.Visible then return end
+
+        local box: TextBox? = nil
+        local wnFrame = wp:FindFirstChild("WorldName", true)
+        if wnFrame then
+            box = wnFrame:IsA("TextBox") and wnFrame or wnFrame:FindFirstChildWhichIsA("TextBox", true)
+        end
+        if not box then
+            for _, desc in ipairs(wp:GetDescendants()) do
+                if desc:IsA("TextBox") and desc.Visible then
+                    box = desc
+                    break
+                end
+            end
+        end
+        if not (box and box:IsA("TextBox")) then return end
+
+        box.Text = cleanTarget
+        task.wait(0.05)
+
+        -- Cari tombol "Enter World" (skala UI memakai UIScale, jadi jangan pakai filter AbsoluteSize > 300!)
+        local area = wp:FindFirstChild("Area") or wp
+        local activeFrame = area:FindFirstChild("active")
+        local mineFrame = area:FindFirstChild("mine")
+        local recentFrame = area:FindFirstChild("recent")
+        local enterBtn: GuiButton? = nil
+        local bestScore = -1
+        for _, desc in ipairs(area:GetDescendants()) do
+            if desc:IsA("TextButton") and desc.Visible then
+                if (activeFrame and desc:IsDescendantOf(activeFrame))
+                    or (mineFrame and desc:IsDescendantOf(mineFrame))
+                    or (recentFrame and desc:IsDescendantOf(recentFrame)) then
+                    continue
+                end
+                local holder = desc.Parent
+                local holderX = (holder and holder:IsA("GuiObject")) and holder.Size.X.Offset or 0
+                local isHomeBtn = holder and holder:IsA("GuiObject") and holder.AnchorPoint.X < 0.6 and holderX > 0 and holderX < 200
+                if not isHomeBtn then
+                    local score = desc.AbsoluteSize.X * desc.AbsoluteSize.Y + desc.AbsolutePosition.X
+                    if holder and holder:IsA("GuiObject") and holder.AnchorPoint.X >= 0.9 and holder.AnchorPoint.Y >= 0.9 then
+                        score = score + 1000000
+                    end
+                    if desc.Size.X.Offset >= 300 or holderX >= 300 then
+                        score = score + 500000
+                    end
+                    if score > bestScore then
+                        bestScore = score
+                        enterBtn = desc
+                    end
+                end
+            end
+        end
+
+        if enterBtn then
+            fireGuiButton(enterBtn)
+            triggered = true
+        else
+            pcall(function()
+                if type(firesignal) == "function" then
+                    firesignal(box.FocusLost, true)
+                    triggered = true
+                end
+            end)
+            if type(getconnections) == "function" then
+                local okF, conns = pcall(getconnections, box.FocusLost)
+                if okF and type(conns) == "table" then
+                    for _, conn in ipairs(conns) do
+                        pcall(function() conn:Fire(true) end)
+                        triggered = true
+                    end
+                end
+            end
+            if not triggered then
+                pcall(function()
+                    box:CaptureFocus()
+                    sendKeySafe(Enum.KeyCode.Return, true)
+                    task.wait(0.04)
+                    sendKeySafe(Enum.KeyCode.Return, false)
+                    triggered = true
+                end)
+            end
+        end
+    end)
+    return triggered
+end
+
+local function attemptWarpWorld(targetWorld: string?)
+    local cleanTarget = sanitizeWorldName(targetWorld)
+    if #cleanTarget == 0 then return end
+    if os.clock() < state.serverTeleportingUntil then
+        return
+    end
+    if state.warpInFlight and (os.clock() - state.warpInFlightStartedAt) < 12.0 then
+        return
+    end
+
+    state.warpInFlight = true
+    state.warpInFlightStartedAt = os.clock()
+
+    task.spawn(function()
+        elevate()
+        local okTry, errTry = pcall(function()
+            World = findWorldFromAnySource()
+            local app = resolveAppContext()
+            local mUI = resolveMenuUI()
+            resolveWorldNavFunctions()
+
+            local w = World
+            local inMenu = isMenuPickerVisible()
+            local directEnter = (app and app.enterWorld) or (app and app.world and app.world.enter) or (w and w.enter) or enterWorldFn
+
+            -- Layer 1: Panggil SATU metode enter resmi tanpa spam ganda saat InvokeServer berjalan
+            local triedDirect = false
+            local directFailedError = false
+            if type(directEnter) == "function" then
+                triedDirect = true
+                local okCall, okEnter, errMsg, isTeleport = pcall(directEnter, cleanTarget)
+                if okCall then
+                    print(string.format("[AutoRejoin] enterWorld(%s) -> ok=%s msg=%s tp=%s",
+                        cleanTarget, tostring(okEnter), tostring(errMsg), tostring(isTeleport)))
+                    if isTeleport == true then
+                        state.serverTeleportingUntil = os.clock() + 20
+                        state.statusText = "Teleport server -> " .. cleanTarget
+                        return
+                    elseif okEnter == true then
+                        pcall(closeMenuOverlays)
+                        return
+                    else
+                        state.statusText = tostring(errMsg or ("Gagal masuk " .. cleanTarget))
+                        -- Jika gagal saat di WorldPicker (mis. bukan error jaringan), jangan langsung double-call remote dalam 1 siklus;
+                        -- hanya fallthrough UI jika remote error / bukan respons penolakan normal
+                        if type(errMsg) == "string" and string.find(string.lower(errMsg), "couldn't reach") then
+                            return
+                        end
+                    end
+                else
+                    directFailedError = true
+                    warn("[AutoRejoin] Error enterWorld: " .. tostring(okEnter))
+                end
+            end
+
+            -- Layer 2 & Layer 4: Saat berada di WorldPicker (MenuGui), gunakan menuUI.enter (setelah reset u572) atau klik tombol UI
+            if inMenu or isMenuPickerVisible() then
+                local menuEnter = (mUI and mUI.enter) or menuEnterFn
+                if type(menuEnter) == "function" and (not triedDirect or directFailedError) then
+                    if mUI and type(mUI.enterFailed) == "function" then
+                        pcall(mUI.enterFailed, "")
+                    end
+                    local okM, errM = pcall(menuEnter, cleanTarget)
+                    if not okM then
+                        warn("[AutoRejoin] Error menuUI.enter: " .. tostring(errM))
+                    end
+                    task.wait(0.25)
+                end
+                if isMenuPickerVisible() and (not triedDirect or directFailedError) then
+                    if tryWorldPickerUI(cleanTarget) then
+                        print("[AutoRejoin] Mengirim masuk world lewat UI WorldPicker -> " .. cleanTarget)
+                    end
+                end
+                return
+            end
+
+            -- Layer 3: Fallback /warp hanya jika saat ini masih berada di dalam world lain
+            if isPlayerInWorld() then
+                if w and type(w.warp) == "function" then
+                    pcall(w.warp, cleanTarget)
+                elseif type(warpFn) == "function" then
+                    pcall(warpFn, cleanTarget)
+                end
+                pcall(function()
+                    local tcs = game:GetService("TextChatService")
+                    if tcs and tcs.TextChannels and tcs.TextChannels:FindFirstChild("RBXGeneral") then
+                        (tcs.TextChannels.RBXGeneral :: any):SendAsync("/warp " .. cleanTarget)
+                    end
+                end)
+            end
+        end)
+        if not okTry then
+            warn("[AutoRejoin] Error attemptWarpWorld: " .. tostring(errTry))
+        end
+        state.warpInFlight = false
+    end)
+end
+
+-- 🚶 Jalan PELAN per tile (anti-rubberband, sama seperti auto walk Plant/Harvest):
+-- tahan tombol sampai pindah 1 tile, lepas, jeda, ulang. Ditutup penyelarasan halus ke tengah tile.
+local STEP_PAUSE = 0.28
+
+local function walkToTile(targetX: number, targetY: number?, timeoutSec: number?): boolean
+    local tEnd = os.clock() + (timeoutSec or 40.0)
     elevate()
-    local restored = false
+    state.isWalking = true
+    local arrived = false
+    local blockedCount = 0
+    local lastJump = 0
+    while os.clock() < tEnd and (state.enabled or state.isRejoining) do
+        local px, py = getLivePos()
+        local curCol, curRow = math.floor(px), math.floor(py)
+        local rowOk = (targetY == nil) or math.abs(curRow - targetY) <= 1
+        if curCol == targetX and rowOk then
+            arrived = true
+            break
+        end
+        -- naik platform: target lebih tinggi (angka Y lebih kecil)
+        if targetY and curRow > targetY and (os.clock() - lastJump) > 0.8 then
+            lastJump = os.clock()
+            sendKeySafe(Enum.KeyCode.W, true)
+            task.wait(0.22)
+            sendKeySafe(Enum.KeyCode.W, false)
+            task.wait(0.35)
+        end
+        if curCol ~= targetX then
+            local dir = (targetX > curCol) and 1 or -1
+            local moveKey = (dir > 0) and Enum.KeyCode.D or Enum.KeyCode.A
+            local stopKey = (dir > 0) and Enum.KeyCode.A or Enum.KeyCode.D
+            sendKeySafe(stopKey, false)
+            sendKeySafe(moveKey, true)
+            local t0 = os.clock()
+            while os.clock() - t0 < 0.9 do
+                task.wait(0.02)
+                local cx = getLivePos()
+                if math.floor(cx) ~= curCol then break end
+            end
+            sendKeySafe(moveKey, false)
+            task.wait(STEP_PAUSE)
+            local nx = getLivePos()
+            if math.floor(nx) == curCol then
+                blockedCount += 1
+                if blockedCount >= 2 then
+                    -- tersangkut rintangan 1 blok: lompat lalu lanjut
+                    sendKeySafe(Enum.KeyCode.W, true)
+                    task.wait(0.2)
+                    sendKeySafe(Enum.KeyCode.W, false)
+                    task.wait(0.3)
+                    blockedCount = 0
+                end
+            else
+                blockedCount = 0
+            end
+        else
+            task.wait(0.25) -- kolom sudah pas, tunggu naik/turun ke baris target
+        end
+    end
+    sendKeySafe(Enum.KeyCode.A, false)
+    sendKeySafe(Enum.KeyCode.D, false)
+    sendKeySafe(Enum.KeyCode.W, false)
+    -- penyelarasan halus ke tengah tile (tap pendek, tunggu diam)
+    for _ = 1, 4 do
+        local px = getLivePos()
+        local diff = (targetX + 0.5) - px
+        if math.abs(diff) <= 0.18 then break end
+        local key = (diff > 0) and Enum.KeyCode.D or Enum.KeyCode.A
+        sendKeySafe(key, true)
+        task.wait(math.abs(diff) > 0.4 and 0.04 or 0.018)
+        sendKeySafe(key, false)
+        task.wait(0.12)
+    end
+    state.isWalking = false
+    return arrived
+end
 
-    -- 1. Restore Balok yang Dipilih
-    if cfg.selectedBlockId and (not st.selectedBlockId or st.selectedBlockId ~= cfg.selectedBlockId) then
-        if acts.selectBlock then
-            pcall(acts.selectBlock, cfg.selectedBlockId)
-            restored = true
+-- =========================================================================
+-- 🤖 AUTO START ENGINE (PnB + Auto Claim + Auto Collect GUI)
+-- =========================================================================
+local updateStatusUI: any = nil
+local updateTargetUI: any = nil
+
+local function releaseMovementKeys()
+    sendKeySafe(Enum.KeyCode.A, false)
+    sendKeySafe(Enum.KeyCode.D, false)
+    sendKeySafe(Enum.KeyCode.W, false)
+    sendKeySafe(Enum.KeyCode.S, false)
+    sendKeySafe(Enum.KeyCode.Space, false)
+end
+
+local function hasLiveEnginePos(): boolean
+    local app = resolveAppContext()
+    if app and type(app.px) == "number" and type(app.py) == "number" then
+        return true
+    end
+    if World and World.goTo then
+        local ok, v = pcall(safeGetUpvalue, World.goTo, 1)
+        if ok and type(v) == "table" and type(rawget(v, "px")) == "number" and type(rawget(v, "py")) == "number" then
+            return true
+        end
+    end
+    local char = lp and lp.Character
+    local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+    return hrp ~= nil
+end
+
+local function resolveTargetDestination(): (number, number)
+    if state.pinnedPos and state.lastX > 0 and state.lastY > 0 then
+        return state.lastX, state.lastY
+    end
+    local pnbState = genv.PnB_State or shared.PnB_State
+    if pnbState and pnbState.standPos and type(pnbState.standPos.x) == "number" and type(pnbState.standPos.y) == "number" then
+        return math.floor(pnbState.standPos.x), math.floor(pnbState.standPos.y)
+    end
+    if genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and type(genv.AutoBreakCustom.StandPos.x) == "number" then
+        return math.floor(genv.AutoBreakCustom.StandPos.x), math.floor(genv.AutoBreakCustom.StandPos.y)
+    end
+    return state.lastX, state.lastY
+end
+
+local function findAutoCollectStartButton(): TextButton?
+    local roots: { Instance } = {}
+    local pGui = lp:FindFirstChild("PlayerGui")
+    if pGui then table.insert(roots, pGui) end
+    table.insert(roots, CoreGui)
+    if type(gethui) == "function" then
+        local okH, hg = pcall(gethui)
+        if okH and hg then table.insert(roots, hg) end
+    end
+
+    for _, root in ipairs(roots) do
+        local acGui = root:FindFirstChild("AutoCollectGUI")
+        if acGui then
+            for _, desc in ipairs(acGui:GetDescendants()) do
+                if desc:IsA("TextButton") and string.find(string.upper(desc.Text), "AUTO COLLECT") then
+                    return desc
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function setAutoCollectRunning(shouldRun: boolean): boolean
+    local ac = genv.AutoCollect
+    if shouldRun then
+        if ac and type(ac.Start) == "function" then
+            local ok = pcall(ac.Start)
+            if ok then return true end
+        end
+        local btn = findAutoCollectStartButton()
+        if not btn then return false end
+        if ac and ac.Status == "START" then
+            -- Restart agar worker memakai data world terbaru setelah rejoin
+            fireGuiButton(btn)
+            task.wait(0.25)
+        end
+        if not ac or ac.Status ~= "START" then
+            fireGuiButton(btn)
+            task.wait(0.15)
+        end
+        return (genv.AutoCollect and genv.AutoCollect.Status == "START") or false
+    else
+        if ac and type(ac.Stop) == "function" then
+            local ok = pcall(ac.Stop)
+            if ok then return true end
+        end
+        if ac and ac.Status == "START" then
+            local btn = findAutoCollectStartButton()
+            if btn then
+                fireGuiButton(btn)
+                task.wait(0.15)
+            end
+            if genv.AutoCollect then
+                genv.AutoCollect.Status = "IDLE"
+            end
+        end
+        return true
+    end
+end
+
+local function waitWorldLoaded(targetClean: string, timeoutSec: number): boolean
+    local deadline = os.clock() + timeoutSec
+    while os.clock() < deadline do
+        World = findWorldFromAnySource()
+        local app = resolveAppContext()
+        local curW = sanitizeWorldName(getCurrentWorldName())
+        local wReady = app and app.world and app.world.fg ~= nil
+        if isPlayerInWorld() and curW == targetClean and (wReady or hasLiveEnginePos()) then
+            return true
+        end
+        task.wait(0.25)
+    end
+    return false
+end
+
+local function ensurePnBAndCollectActive(destX: number, destY: number, wasPnB: boolean, wasClaim: boolean, wasCollect: boolean)
+    -- Beri jeda singkat jika script PnB / ConfigManager baru saja boot dari autoexec
+    local waitDeadline = os.clock() + 3.0
+    while os.clock() < waitDeadline do
+        local acts = genv.PnB_Actions or shared.PnB_Actions
+        local st = genv.PnB_State or shared.PnB_State
+        if acts and st and st.selectedBlockId then
+            break
+        end
+        if not acts and not findAutoCollectStartButton() then
+            task.wait(0.25)
+        elseif acts and st and not st.selectedBlockId then
+            task.wait(0.25)
+        else
+            break
         end
     end
 
-    -- 2. Restore Stand Pos
-    if cfg.standPos and cfg.standPos.x and cfg.standPos.y then
-        if not st.standPos or st.standPos.x ~= cfg.standPos.x or st.standPos.y ~= cfg.standPos.y then
-            if acts.setStandPos then
-                pcall(acts.setStandPos, cfg.standPos.x, cfg.standPos.y)
-                restored = true
+    local pnbActions = genv.PnB_Actions or shared.PnB_Actions
+    local pnbState = genv.PnB_State or shared.PnB_State
+    local startedItems: { string } = {}
+
+    if pnbActions and type(pnbActions.rehook) == "function" then
+        pcall(pnbActions.rehook)
+        task.wait(0.1)
+    end
+
+    -- 1. Aktifkan PnB Auto Claim (💎 Claim: ON) jika diinginkan (tanpa flicker OFF->ON)
+    if (state.autoResumeClaim or wasClaim) and pnbActions and type(pnbActions.toggleClaim) == "function" then
+        state.statusText = "Mengaktifkan Auto Claim PnB..."
+        if updateStatusUI then pcall(updateStatusUI) end
+        local okClaim, claimActive = pcall(pnbActions.toggleClaim, true)
+        if okClaim and claimActive then
+            table.insert(startedItems, "Claim")
+            print("[AutoRejoin] Auto Claim PnB diaktifkan!")
+        end
+    end
+
+    -- 2. Start Auto PnB HANYA jika blok dipilih, bukan stop staff, dan stok item target masih ada
+    local blockedByOutOfStock = false
+    if (state.autoResumePnB or wasPnB) and pnbActions and type(pnbActions.togglePnB) == "function" then
+        if pnbState and not pnbState.standPos and destX > 0 and destY > 0 and type(pnbActions.setStandPos) == "function" then
+            pcall(pnbActions.setStandPos, destX, destY)
+        end
+
+        local stopReason = pnbState and pnbState.stopReason
+        local isStaffStop = (stopReason == "staff")
+        local outOfStock = (pnbState and (pnbState.outOfStock == true or stopReason == "out_of_stock")) or false
+        local hasStock = true
+        if type(pnbActions.hasStock) == "function" then
+            local okStock, stockRes = pcall(pnbActions.hasStock)
+            if okStock then
+                hasStock = (stockRes == true)
+            end
+        end
+
+        if pnbState and not pnbState.selectedBlockId then
+            warn("[AutoRejoin] Block PnB belum dipilih! Pilih item block di UI PnB terlebih dahulu.")
+            state.statusText = "Masuk World (Pilih Block PnB)"
+        elseif isStaffStop then
+            print("[AutoRejoin] Stop karena Staff terdeteksi — Auto PnB tetap dimatikan.")
+            state.statusText = "Stop Aman (Staff Terdeteksi)"
+        elseif outOfStock or not hasStock then
+            blockedByOutOfStock = true
+            if pnbState and pnbState.autoPnB then
+                pcall(pnbActions.togglePnB, false)
+            end
+            print("[AutoRejoin] Item target habis! Auto PnB tetap dimatikan (tidak dipaksa nyala).")
+            state.statusText = "Item Target Habis (PnB OFF)"
+        elseif pnbState and pnbState.autoPnB then
+            table.insert(startedItems, "PnB")
+        else
+            state.statusText = "Memulai Auto PnB..."
+            if updateStatusUI then pcall(updateStatusUI) end
+            local okPnB, pnbActive = pcall(pnbActions.togglePnB, true)
+            if okPnB and pnbActive then
+                table.insert(startedItems, "PnB")
+                print("[AutoRejoin] Auto PnB berhasil dijalankan!")
+            elseif pnbState and (pnbState.outOfStock or pnbState.stopReason == "out_of_stock") then
+                blockedByOutOfStock = true
+                state.statusText = "Item Target Habis (PnB OFF)"
             end
         end
     end
 
-    -- 3. Restore Stock Pos
-    if cfg.stockPos and cfg.stockPos.x and cfg.stockPos.y then
-        if not st.stockPos or st.stockPos.x ~= cfg.stockPos.x or st.stockPos.y ~= cfg.stockPos.y then
-            if acts.setStockPos then
-                pcall(acts.setStockPos, cfg.stockPos.x, cfg.stockPos.y)
-                restored = true
+    -- 3. Aktifkan Script AutoCollect GUI (auto_collect_and_drop_manual) jika terpasang & diaktifkan
+    if state.autoStartCollectScript or wasCollect then
+        local hasCollectUI = findAutoCollectStartButton() ~= nil or (genv.AutoCollect and type(genv.AutoCollect.Start) == "function")
+        if hasCollectUI then
+            state.statusText = "Mengaktifkan AutoCollect..."
+            if updateStatusUI then pcall(updateStatusUI) end
+            local okCol = setAutoCollectRunning(true)
+            if okCol then
+                table.insert(startedItems, "AutoCollect")
+                print("[AutoRejoin] Script AutoCollect berhasil diaktifkan!")
             end
         end
     end
 
-    -- 4. Restore Seed Drop Pos
-    if cfg.seedDropPos and cfg.seedDropPos.x and cfg.seedDropPos.y then
-        if not st.seedDropPos or st.seedDropPos.x ~= cfg.seedDropPos.x or st.seedDropPos.y ~= cfg.seedDropPos.y then
-            if acts.setSeedDropPos then
-                pcall(acts.setSeedDropPos, cfg.seedDropPos.x, cfg.seedDropPos.y)
-                restored = true
+    if blockedByOutOfStock then
+        if #startedItems > 0 then
+            state.statusText = "Item Habis | PnB OFF (" .. table.concat(startedItems, "+") .. ")"
+        else
+            state.statusText = "Item Target Habis (PnB OFF)"
+        end
+    elseif #startedItems > 0 then
+        state.statusText = "Aktif (" .. table.concat(startedItems, " + ") .. ")"
+    elseif state.statusText == "Memulai Auto PnB..." or state.statusText == "Mengaktifkan Auto Claim PnB..." then
+        state.statusText = "Rejoin Selesai (Standby)"
+    end
+end
+
+local function performRejoinCycle(rawTarget: string?, isManual: boolean): boolean
+    local cleanTarget = sanitizeWorldName(rawTarget)
+    if #cleanTarget == 0 then
+        cleanTarget = sanitizeWorldName(getCurrentWorldName())
+        if #cleanTarget > 0 then state.targetWorld = cleanTarget end
+    end
+    if #cleanTarget == 0 or state.isRejoining then
+        return false
+    end
+
+    state.isRejoining = true
+    state.serverTeleportingUntil = 0
+    state.warpInFlight = false
+    state.warpInFlightStartedAt = 0
+    local pnbActions = genv.PnB_Actions or shared.PnB_Actions
+    local pnbState = genv.PnB_State or shared.PnB_State
+    local wasPnB = (pnbState and pnbState.autoPnB == true) or false
+    local wasClaim = (pnbState and pnbState.autoClaim == true) or false
+    local wasCollect = (genv.AutoCollect and genv.AutoCollect.Status == "START") or false
+
+    local okCycle, cycleResult = pcall(function()
+        if not isManual then
+            state.rejoinCount = state.rejoinCount + 1
+        end
+        state.statusText = string.format("Masuk World %s...", cleanTarget)
+        if updateStatusUI then pcall(updateStatusUI) end
+        print(string.format("[AutoRejoin] Memulai siklus rejoin -> %s (Rejoin #%d)", cleanTarget, state.rejoinCount))
+
+        -- 1. Hentikan worker sementara agar tidak bentrok saat warp & jalan
+        if pnbActions and type(pnbActions.togglePnB) == "function" and wasPnB then
+            pcall(pnbActions.togglePnB, false)
+        end
+        if wasCollect then
+            setAutoCollectRunning(false)
+        end
+        releaseMovementKeys()
+        task.wait(1.0)
+
+        -- 2. Warp berulang sampai benar-benar masuk world target (maks 90 detik)
+        local deadline = os.clock() + 90
+        local nextAttempt = 0
+        local enteredTarget = false
+        while os.clock() < deadline and (state.enabled or isManual) do
+            World = findWorldFromAnySource()
+            local curClean = sanitizeWorldName(getCurrentWorldName())
+            if isPlayerInWorld() and curClean == cleanTarget then
+                enteredTarget = true
+                break
             end
+            if os.clock() >= nextAttempt and os.clock() >= state.serverTeleportingUntil and (not state.warpInFlight or (os.clock() - state.warpInFlightStartedAt) >= 12.0) then
+                nextAttempt = os.clock() + 4.0
+                attemptWarpWorld(cleanTarget)
+            end
+            task.wait(0.5)
         end
-    end
 
-    -- 5. Restore Target Seed ID
-    if cfg.targetSeedId and (not st.targetSeedId or st.targetSeedId ~= cfg.targetSeedId) then
-        if acts.setTargetSeed then
-            pcall(acts.setTargetSeed, cfg.targetSeedId)
-            restored = true
+        if not enteredTarget then
+            state.statusText = "Gagal masuk " .. cleanTarget .. ", coba lagi"
+            warn("[AutoRejoin] Timeout masuk world " .. cleanTarget)
+            return false
         end
+
+        -- 3. Tutup menu sisa (jika ada), tunggu grid & posisi karakter termuat, reset Net guard
+        closeMenuOverlays()
+        state.statusText = "Memuat map " .. cleanTarget .. "..."
+        if updateStatusUI then pcall(updateStatusUI) end
+        waitWorldLoaded(cleanTarget, 15.0)
+        task.wait(1.5)
+        closeMenuOverlays()
+
+        World = findWorldFromAnySource()
+        local app = resolveAppContext()
+        if app and app.world then
+            app.world.busySent = nil
+        end
+        pcall(healByteNet)
+        releaseMovementKeys()
+
+        -- 3b. Terapkan config bernama (★) + config per-world dulu supaya Pos Berdiri & block sudah benar
+        if Hub.cfg and Hub.cfg.onWorldEntered then
+            pcall(Hub.cfg.onWorldEntered, cleanTarget, true)
+        end
+
+        -- 4. Jalan menuju posisi berdiri / posisi tersimpan
+        local destX, destY = resolveTargetDestination()
+        if destX > 0 and destY > 0 then
+            local curX, curY = getLivePos()
+            state.statusText = string.format("Menuju Pos (%d, %d)...", destX, destY)
+            if updateStatusUI then pcall(updateStatusUI) end
+            print(string.format("[AutoRejoin] Masuk %s! Spawn: (%.1f, %.1f) -> Target: (%d, %d)", cleanTarget, curX, curY, destX, destY))
+            for _ = 1, 2 do
+                if walkToTile(destX, destY, 15.0) then
+                    break
+                end
+                task.wait(0.4)
+            end
+            releaseMovementKeys()
+            task.wait(0.3)
+        end
+
+        -- 5. Jalankan Auto PnB & Auto Collect
+        ensurePnBAndCollectActive(destX, destY, wasPnB, wasClaim, wasCollect)
+        return true
+    end)
+
+    releaseMovementKeys()
+    state.outsideSeconds = 0
+    state.lastRejoinAt = os.clock()
+    state.warpInFlight = false
+    state.isRejoining = false
+    if okCycle and cycleResult == true then
+        saveConfigToDisk()
+        if updateStatusUI then pcall(updateStatusUI) end
+        return true
+    elseif not okCycle then
+        warn("[AutoRejoin] Error siklus rejoin: " .. tostring(cycleResult))
+        state.statusText = "Error Rejoin (Retry)"
+    end
+    if updateStatusUI then pcall(updateStatusUI) end
+    return false
+end
+
+-- =========================================================================
+-- 🖥️ USER INTERFACE (GUI) - Dark Card Theme
+-- =========================================================================
+
+-- GUI dikelola GROWBLOX HUB: modul ini hanya mengisi `page`
+local sg: any = {Destroy = function() end}
+
+if sg then
+    local T = {
+        bg = Color3.fromRGB(8, 13, 27),
+        card = Color3.fromRGB(18, 30, 58),
+        accent = Color3.fromRGB(59, 130, 246),
+        green = Color3.fromRGB(34, 197, 94),
+        red = Color3.fromRGB(239, 68, 68),
+        text = Color3.fromRGB(226, 234, 248),
+        sub = Color3.fromRGB(138, 154, 186),
+        line = Color3.fromRGB(34, 54, 96),
+    }
+    local main = page
+
+    local content = Instance.new("Frame", main)
+    content.Size = UDim2.new(1, -20, 1, -16)
+    content.Position = UDim2.fromOffset(10, 8)
+    content.BackgroundTransparency = 1
+
+    local list = Instance.new("UIListLayout", content)
+    list.Padding = UDim.new(0, 6)
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+
+    -- Info Card
+    local infoCard = Instance.new("Frame", content)
+    infoCard.Size = UDim2.new(1, 0, 0, 95)
+    infoCard.BackgroundColor3 = T.card
+    infoCard.BorderSizePixel = 0
+    Instance.new("UICorner", infoCard).CornerRadius = UDim.new(0, 8)
+
+    local statusLabel = Instance.new("TextLabel", infoCard)
+    statusLabel.Size = UDim2.new(1, -16, 0, 20)
+    statusLabel.Position = UDim2.fromOffset(8, 6)
+    statusLabel.Text = "Status: 🟢 Aktif (Memantau World)"
+    statusLabel.TextColor3 = T.green
+    statusLabel.Font = Enum.Font.GothamBold
+    statusLabel.TextSize = 11
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.BackgroundTransparency = 1
+
+    local worldLabel = Instance.new("TextLabel", infoCard)
+    worldLabel.Size = UDim2.new(1, -16, 0, 18)
+    worldLabel.Position = UDim2.fromOffset(8, 26)
+    worldLabel.Text = "World: --- | Target: ---"
+    worldLabel.TextColor3 = T.text
+    worldLabel.Font = Enum.Font.Gotham
+    worldLabel.TextSize = 11
+    worldLabel.TextXAlignment = Enum.TextXAlignment.Left
+    worldLabel.BackgroundTransparency = 1
+
+    local posLabel = Instance.new("TextLabel", infoCard)
+    posLabel.Size = UDim2.new(1, -16, 0, 18)
+    posLabel.Position = UDim2.fromOffset(8, 44)
+    posLabel.Text = "Pos Live: (0, 0) | Target: (0, 0)"
+    posLabel.TextColor3 = T.text
+    posLabel.Font = Enum.Font.Gotham
+    posLabel.TextSize = 11
+    posLabel.TextXAlignment = Enum.TextXAlignment.Left
+    posLabel.BackgroundTransparency = 1
+
+    local statsLabel = Instance.new("TextLabel", infoCard)
+    statsLabel.Size = UDim2.new(1, -16, 0, 18)
+    statsLabel.Position = UDim2.fromOffset(8, 64)
+    statsLabel.Text = "🛡️ Anti-AFK: ON | Rejoin Count: 0"
+    statsLabel.TextColor3 = T.sub
+    statsLabel.Font = Enum.Font.Gotham
+    statsLabel.TextSize = 10
+    statsLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statsLabel.BackgroundTransparency = 1
+
+    -- Toggle Button
+    local toggleBtn = Instance.new("TextButton", content)
+    toggleBtn.Size = UDim2.new(1, 0, 0, 32)
+    toggleBtn.BackgroundColor3 = T.green
+    toggleBtn.Text = "🟢 Auto Rejoin & Walk: ON"
+    toggleBtn.TextColor3 = Color3.new(1, 1, 1)
+    toggleBtn.Font = Enum.Font.GothamBold
+    toggleBtn.TextSize = 12
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 6)
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        state.enabled = not state.enabled
+        if state.enabled then
+            toggleBtn.BackgroundColor3 = T.green
+            toggleBtn.Text = "🟢 Auto Rejoin & Walk: ON"
+            statusLabel.Text = "Status: 🟢 Aktif (Memantau World)"
+            statusLabel.TextColor3 = T.green
+        else
+            toggleBtn.BackgroundColor3 = T.red
+            toggleBtn.Text = "🔴 Auto Rejoin & Walk: OFF"
+            statusLabel.Text = "Status: ⏸️ Dihentikan (Manual Pause)"
+            statusLabel.TextColor3 = T.red
+        end
+    end)
+
+    -- Manual Pos Pin Row (Pin + Unlock)
+    local pinRow = Instance.new("Frame", content)
+    pinRow.Size = UDim2.new(1, 0, 0, 28)
+    pinRow.BackgroundTransparency = 1
+
+    local pinBtn = Instance.new("TextButton", pinRow)
+    pinBtn.Size = UDim2.new(0.80, -4, 1, 0)
+    pinBtn.BackgroundColor3 = T.card
+    pinBtn.Text = state.pinnedPos and "🔒 Posisi Terkunci (Klik Update)" or "📍 Kunci World & Posisi Sekarang"
+    pinBtn.TextColor3 = state.pinnedPos and T.green or T.accent
+    pinBtn.Font = Enum.Font.GothamBold
+    pinBtn.TextSize = 11
+    Instance.new("UICorner", pinBtn).CornerRadius = UDim.new(0, 6)
+
+    local unlockBtn = Instance.new("TextButton", pinRow)
+    unlockBtn.Size = UDim2.new(0.20, 0, 1, 0)
+    unlockBtn.Position = UDim2.new(0.80, 0, 0, 0)
+    unlockBtn.BackgroundColor3 = T.card
+    unlockBtn.Text = "🔓"
+    unlockBtn.TextColor3 = T.sub
+    unlockBtn.Font = Enum.Font.GothamBold
+    unlockBtn.TextSize = 12
+    Instance.new("UICorner", unlockBtn).CornerRadius = UDim.new(0, 6)
+
+    local function refreshPinUI()
+        pinBtn.Text = state.pinnedPos and "🔒 Posisi Terkunci (Klik Update)" or "📍 Kunci World & Posisi Sekarang"
+        pinBtn.TextColor3 = state.pinnedPos and T.green or T.accent
     end
 
-    -- 6. Restore Arah
-    if cfg.direction and acts.setDirection then
-        pcall(acts.setDirection, cfg.direction)
+    pinBtn.MouseButton1Click:Connect(function()
+        elevate()
+        local curX, curY = getLivePos()
+        local curW = sanitizeWorldName(getCurrentWorldName())
+        if #curW > 0 then
+            state.targetWorld = curW
+        end
+        state.lastX = math.floor(curX)
+        state.lastY = math.floor(curY)
+        state.pinnedPos = true
+        local pnbActions = genv.PnB_Actions or shared.PnB_Actions
+        local pnbState = genv.PnB_State or shared.PnB_State
+        if pnbActions and pnbState and not pnbState.standPos and type(pnbActions.setStandPos) == "function" then
+            pcall(pnbActions.setStandPos, state.lastX, state.lastY)
+        end
+        refreshPinUI()
+        saveConfigToDisk()
+        if updateTargetUI then updateTargetUI() end
+        print(string.format("[AutoRejoin] World & Posisi dikunci: %s (%d, %d)", state.targetWorld, state.lastX, state.lastY))
+    end)
+
+    unlockBtn.MouseButton1Click:Connect(function()
+        elevate()
+        state.pinnedPos = false
+        refreshPinUI()
+        saveConfigToDisk()
+        if updateTargetUI then updateTargetUI() end
+        print("[AutoRejoin] Kunci posisi dilepas (mode ikuti StandPos / Live).")
+    end)
+
+    -- Manual Warp & Start Button
+    local warpBtn = Instance.new("TextButton", content)
+    warpBtn.Size = UDim2.new(1, 0, 0, 28)
+    warpBtn.BackgroundColor3 = T.card
+    warpBtn.Text = "🚀 Masuk, Jalan & Start PnB + Collect"
+    warpBtn.TextColor3 = T.text
+    warpBtn.Font = Enum.Font.GothamBold
+    warpBtn.TextSize = 11
+    Instance.new("UICorner", warpBtn).CornerRadius = UDim.new(0, 6)
+
+    warpBtn.MouseButton1Click:Connect(function()
+        task.spawn(function()
+            performRejoinCycle(state.targetWorld, true)
+        end)
+    end)
+
+    local function makeToggleRow(text: string, onClick: (TextButton) -> ())
+        local row = Instance.new("Frame", content)
+        row.Size = UDim2.new(1, 0, 0, 24)
+        row.BackgroundColor3 = T.card
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+        local btn = Instance.new("TextButton", row)
+        btn.Size = UDim2.new(1, 0, 1, 0)
+        btn.BackgroundTransparency = 1
+        btn.Text = text
+        btn.TextColor3 = T.text
+        btn.Font = Enum.Font.Gotham
+        btn.TextSize = 11
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+
+        btn.MouseButton1Click:Connect(function()
+            onClick(btn)
+        end)
+        return btn
     end
 
-    -- 7. 🧱 RESTORE CUSTOM TILES & MODE (MURNI CUSTOM - AMAN DARI BATAS WORLD)
-    local curPX = (st.standPos and st.standPos.x) or (cfg.standPos and cfg.standPos.x) or 98
-    local cleanTiles = {}
-    local tileCount = 0
+    local function syncToggleLabels(pnbBtn: TextButton, claimBtn: TextButton, collectBtn: TextButton, afkBtn: TextButton)
+        pnbBtn.Text = state.autoResumePnB and "  ☑️ Auto-Start PnB (Put & Break)" or "  ⬜ Auto-Start PnB (Put & Break)"
+        claimBtn.Text = state.autoResumeClaim and "  ☑️ Auto-Claim PnB (💎 Claim: ON)" or "  ⬜ Auto-Claim PnB (💎 Claim: OFF)"
+        collectBtn.Text = state.autoStartCollectScript and "  ☑️ Auto-Start AutoCollect GUI" or "  ⬜ Auto-Start AutoCollect GUI"
+        afkBtn.Text = state.antiAFK and "  🛡️ Anti-AFK 20-Menit Aktif" or "  ⬜ Anti-AFK Nonaktif"
+    end
 
-    if cfg.customTiles and type(cfg.customTiles) == "table" then
-        for k, v in pairs(cfg.customTiles) do
-            if v == true then
-                local parts = string.split(tostring(k), ",")
-                local dx = tonumber(parts[1])
-                local dy = tonumber(parts[2])
-                if dx and dy then
-                    -- Filter ketat: hilangkan tile dx >= 2 atau dx <= -2 yang keluar dari batas world (0..99)
-                    local tileX = curPX + dx
-                    if tileX >= 0 and tileX < 100 and math.abs(dx) <= 1 then
-                        cleanTiles[tostring(k)] = true
-                        tileCount = tileCount + 1
+    local pnbCheck: TextButton
+    local claimCheck: TextButton
+    local collectCheck: TextButton
+    local afkCheck: TextButton
+
+    pnbCheck = makeToggleRow("", function()
+        state.autoResumePnB = not state.autoResumePnB
+        syncToggleLabels(pnbCheck, claimCheck, collectCheck, afkCheck)
+        saveConfigToDisk()
+    end)
+
+    claimCheck = makeToggleRow("", function()
+        state.autoResumeClaim = not state.autoResumeClaim
+        syncToggleLabels(pnbCheck, claimCheck, collectCheck, afkCheck)
+        saveConfigToDisk()
+    end)
+
+    collectCheck = makeToggleRow("", function()
+        state.autoStartCollectScript = not state.autoStartCollectScript
+        syncToggleLabels(pnbCheck, claimCheck, collectCheck, afkCheck)
+        saveConfigToDisk()
+    end)
+
+    afkCheck = makeToggleRow("", function()
+        state.antiAFK = not state.antiAFK
+        syncToggleLabels(pnbCheck, claimCheck, collectCheck, afkCheck)
+        statsLabel.Text = string.format("🛡️ Anti-AFK: %s | Rejoin Count: %d", state.antiAFK and "ON" or "OFF", state.rejoinCount)
+        saveConfigToDisk()
+    end)
+
+    syncToggleLabels(pnbCheck, claimCheck, collectCheck, afkCheck)
+
+    updateStatusUI = function()
+        elevate()
+        local curX, curY = getLivePos()
+        local curW = getCurrentWorldName() or "---"
+        local inW = isPlayerInWorld()
+        local destX, destY = resolveTargetDestination()
+        if not state.enabled then
+            statusLabel.Text = "Status: ⏸️ Dihentikan (Manual Pause)"
+            statusLabel.TextColor3 = T.red
+        elseif state.isRejoining then
+            statusLabel.Text = "Status: 🔄 " .. (state.statusText or "Rejoining...")
+            statusLabel.TextColor3 = T.accent
+        else
+            statusLabel.Text = "Status: 🟢 " .. (state.statusText or "Memantau World")
+            statusLabel.TextColor3 = T.green
+        end
+        worldLabel.Text = string.format("World: %s | Target: %s", inW and curW or "(Lobby/Menu)", (state.targetWorld and #state.targetWorld > 0) and state.targetWorld or "---")
+        posLabel.Text = string.format("Pos: (%.1f, %.1f) | Tujuan%s: (%d, %d)", curX, curY, state.pinnedPos and "🔒" or "", destX, destY)
+        statsLabel.Text = string.format("🛡️ Anti-AFK: %s | Rejoin Count: %d", state.antiAFK and "ON" or "OFF", state.rejoinCount)
+    end
+
+    updateTargetUI = function()
+        updateStatusUI()
+    end
+end
+
+-- =========================================================================
+-- 🔄 MAIN REJOIN & RETURN WATCHDOG LOOP
+-- =========================================================================
+state.watchdogThread = task.spawn(function()
+    elevate()
+    print("[AutoRejoin] Watchdog Auto Rejoin & Auto Start (PnB + Collect) aktif.")
+    state.outsideSeconds = 0
+
+    while true do
+        task.wait(1.0)
+        local okTick, errTick = pcall(function()
+            elevate()
+            World = findWorldFromAnySource()
+            local inWorld = isPlayerInWorld()
+            local curW = sanitizeWorldName(getCurrentWorldName())
+            local targetClean = sanitizeWorldName(state.targetWorld)
+            if #targetClean == 0 then
+                local pnbSaved = sanitizeWorldName(genv.PnB_SavedWorld or shared.PnB_SavedWorld)
+                if #pnbSaved > 0 and pnbSaved ~= "START" then
+                    state.targetWorld = pnbSaved
+                    targetClean = pnbSaved
+                end
+            end
+            local pnbState = genv.PnB_State or shared.PnB_State
+            local pnbOrCollectIntent = (pnbState and pnbState.autoPnB == true) or (genv.AutoCollect and genv.AutoCollect.Status == "START") or false
+            local wrongWorld = inWorld and #targetClean > 0 and #curW > 0 and curW ~= targetClean and (state.pinnedPos or pnbOrCollectIntent)
+
+            if inWorld and not wrongWorld then
+                state.outsideSeconds = 0
+                state.serverTeleportingUntil = 0
+                if #curW > 0 then
+                    state.currentWorld = curW
+                    if not state.pinnedPos and (#targetClean == 0 or curW ~= "START") then
+                        state.targetWorld = curW
                     end
                 end
-            end
-        end
-    end
 
-    if tileCount > 0 then
-        if st.customTiles then
-            table.clear(st.customTiles)
-            for k, _ in pairs(cleanTiles) do
-                st.customTiles[k] = true
-            end
-        end
-
-        -- SELALU gunakan mode "Custom" agar applyModePreset TIDAK menimpa matriks dengan dx=2
-        st.mode = "Custom"
-        if acts.setMode then
-            pcall(acts.setMode, "Custom")
-        end
-        if acts.refreshMatrix then
-            pcall(acts.refreshMatrix)
-        end
-
-        local pGui = lp and lp:FindFirstChild("PlayerGui")
-        local pnbGui = pGui and (pGui:FindFirstChild("PlantAndBreakGUI") or pGui:FindFirstChild("PnB_ScreenGui"))
-        if pnbGui then
-            local modeBtn = pnbGui:FindFirstChild("Mode", true) or pnbGui:FindFirstChild("ModeBtn", true)
-            if modeBtn and modeBtn:IsA("TextButton") then
-                modeBtn.Text = string.format("Mode: Custom (%d-Blok)", tileCount)
-            end
-        end
-        restored = true
-    elseif cfg.mode and acts.setMode then
-        pcall(acts.setMode, cfg.mode)
-    end
-
-    if restored then
-        local standStr = (cfg.standPos and string.format("(%d,%d)", cfg.standPos.x, cfg.standPos.y)) or "-"
-        local blockStr = tostring(cfg.selectedBlockId or "-")
-        print(string.format("[PnB ConfigManager] 💾 Config World '%s' Dimuat! [Stand: %s | Balok: %s | Mode: Custom (%d Tiles)]. Siap RUN!", worldName, standStr, blockStr, tileCount))
-        if genv.PnB_UpdateStatusFn then
-            pcall(genv.PnB_UpdateStatusFn, string.format("✅ Config %s Dimuat (%d Tiles)! Siap Run.", worldName, tileCount))
-        end
-    end
-
-    return restored
-end
-
--- =========================================================================
--- 💾 6. AUTO-SAVE MONITOR: Simpan Perubahan Secara Real-time ke Disk
--- =========================================================================
-local isRunning = true
-local lastSavedSignature = ""
-
-local function createConfigSignature(st: any): string
-    if not st then return "" end
-    local sp = st.standPos and (st.standPos.x .. "," .. st.standPos.y) or ""
-    local stp = st.stockPos and (st.stockPos.x .. "," .. st.stockPos.y) or ""
-    local sdp = st.seedDropPos and (st.seedDropPos.x .. "," .. st.seedDropPos.y) or ""
-    local bid = tostring(st.selectedBlockId or "")
-    local sid = tostring(st.targetSeedId or "")
-    local m = tostring(st.mode or "")
-    local d = tostring(st.direction or "")
-
-    local tileKeys = {}
-    if st.customTiles and type(st.customTiles) == "table" then
-        for k, v in pairs(st.customTiles) do
-            if v == true then table.insert(tileKeys, tostring(k)) end
-        end
-        table.sort(tileKeys)
-    end
-    local ts = table.concat(tileKeys, ";")
-
-    return sp .. "|" .. stp .. "|" .. sdp .. "|" .. bid .. "|" .. sid .. "|" .. m .. "|" .. d .. "|" .. ts
-end
-
-local function captureAndSaveConfig(worldName: string)
-    local st = genv.PnB_State
-    if not st then return end
-
-    if not st.standPos and not st.selectedBlockId and not st.stockPos and not st.seedDropPos then
-        return
-    end
-    if not worldName or worldName == "DEFAULT" or worldName == "MENU" or #worldName == 0 then
-        return
-    end
-
-    local currentSig = createConfigSignature(st)
-    if currentSig == lastSavedSignature or #currentSig < 5 then
-        return
-    end
-
-    local allConfigs = loadAllConfigsFromDisk()
-    local worldCfg = allConfigs[worldName] or {}
-
-    if st.selectedBlockId then worldCfg.selectedBlockId = st.selectedBlockId end
-    if st.selectedBlockName then worldCfg.selectedBlockName = st.selectedBlockName end
-    if st.standPos then worldCfg.standPos = { x = st.standPos.x, y = st.standPos.y } end
-    if st.stockPos then worldCfg.stockPos = { x = st.stockPos.x, y = st.stockPos.y } end
-    if st.seedDropPos then worldCfg.seedDropPos = { x = st.seedDropPos.x, y = st.seedDropPos.y } end
-    if st.targetSeedId then worldCfg.targetSeedId = st.targetSeedId end
-    if st.direction then worldCfg.direction = st.direction end
-
-    local activeCount = 0
-    if st.customTiles and type(st.customTiles) == "table" then
-        worldCfg.customTiles = {}
-        for k, v in pairs(st.customTiles) do
-            if v == true then
-                local parts = string.split(tostring(k), ",")
-                local dx = tonumber(parts[1])
-                -- Simpan hanya tile yang aman (dx <= 1)
-                if dx and math.abs(dx) <= 1 then
-                    worldCfg.customTiles[tostring(k)] = true
-                    activeCount = activeCount + 1
-                end
-            end
-        end
-    end
-
-    worldCfg.mode = (activeCount > 1) and "Custom" or (st.mode or "1-Tile")
-
-    allConfigs[worldName] = worldCfg
-    allConfigs["__last"] = worldCfg
-    saveAllConfigsToDisk(allConfigs)
-    lastSavedSignature = currentSig
-    print(string.format("[PnB ConfigManager] 💾 Config world '%s' disimpan ke disk [Mode: %s | Tiles: %d].", worldName, worldCfg.mode, activeCount))
-end
-
--- =========================================================================
--- 🚀 7. MAIN WATCHDOG THREAD
--- =========================================================================
-local currentWorld = getCurrentWorldName()
-injectIntoAutoBreakCustom(currentWorld)
-
-local monitorThread = task.spawn(function()
-    print("[PnB ConfigManager] Persistent Config Guardian & ByteNet Healer Aktif.")
-    local hasLoadedCurrentWorld = false
-    local lastWorldCheck = ""
-
-    while isRunning do
-        task.wait(0.5)
-        if not isRunning then break end
-
-        -- Cek world saat ini
-        local liveWorld = getCurrentWorldName()
-        if liveWorld ~= "DEFAULT" and liveWorld ~= "MENU" and liveWorld ~= lastWorldCheck then
-            lastWorldCheck = liveWorld
-            hasLoadedCurrentWorld = false
-            injectIntoAutoBreakCustom(liveWorld)
-        end
-
-        -- Coba load config saat PnB_Actions sudah siap
-        if not hasLoadedCurrentWorld and genv.PnB_Actions and genv.PnB_State then
-            local success = applyConfigToPnB(liveWorld)
-            if success then
-                hasLoadedCurrentWorld = true
-            end
-        end
-
-        -- 🛡️ RUNTIME TILE SANITIZER & MODE GUARDIAN:
-        if genv.PnB_State then
-            local st = genv.PnB_State
-            if st.customTiles and type(st.customTiles) == "table" then
-                -- Hapus tile dx >= 2 atau dx <= -2 yang keluar batas
-                local removedOutOfBounds = false
-                for k, v in pairs(st.customTiles) do
-                    if v == true then
-                        local parts = string.split(tostring(k), ",")
-                        local dx = tonumber(parts[1])
-                        if dx and math.abs(dx) > 1 then
-                            st.customTiles[k] = nil
-                            removedOutOfBounds = true
+                -- Simpan/sinkronkan tujuan posisi tanpa merusak StandPos atau posisi terkunci
+                if not state.isRejoining and not state.isWalking and not state.pinnedPos then
+                    if pnbState and pnbState.standPos and type(pnbState.standPos.x) == "number" and pnbState.standPos.x > 0 then
+                        state.lastX = math.floor(pnbState.standPos.x)
+                        state.lastY = math.floor(pnbState.standPos.y)
+                    elseif genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and type(genv.AutoBreakCustom.StandPos.x) == "number" and genv.AutoBreakCustom.StandPos.x > 0 then
+                        state.lastX = math.floor(genv.AutoBreakCustom.StandPos.x)
+                        state.lastY = math.floor(genv.AutoBreakCustom.StandPos.y)
+                    elseif (os.clock() - state.lastRejoinAt) > 6 then
+                        local px, py = getLivePos()
+                        if px > 0 and py > 0 and hasLiveEnginePos() then
+                            state.lastX = math.floor(px)
+                            state.lastY = math.floor(py)
                         end
                     end
                 end
 
-                local tileCount = countActiveCustomTiles(st.customTiles)
-                if tileCount > 1 and st.mode ~= "Custom" then
-                    st.mode = "Custom"
-                    removedOutOfBounds = true
+                -- Simpan targetWorld & posisi secara berkala ke disk agar saat tiba-tiba keluar/restart ke WorldPicker tetap ingat world target
+                local nowTarget = sanitizeWorldName(state.targetWorld)
+                if #nowTarget > 0 and nowTarget ~= "START" and (nowTarget ~= state.lastSavedTarget or (os.clock() - state.lastSavedAt) >= 30) then
+                    state.lastSavedTarget = nowTarget
+                    state.lastSavedAt = os.clock()
+                    saveConfigToDisk()
                 end
 
-                if removedOutOfBounds and genv.PnB_Actions and genv.PnB_Actions.refreshMatrix then
-                    pcall(genv.PnB_Actions.refreshMatrix)
+                if pnbState and not pnbState.autoPnB and (pnbState.outOfStock == true or pnbState.stopReason == "out_of_stock") then
+                    state.statusText = "Item Target Habis (PnB OFF)"
+                elseif pnbState and pnbState.autoPnB and state.statusText == "Item Target Habis (PnB OFF)" then
+                    state.statusText = "Memantau World (PnB ON)"
                 end
+            else
+                state.outsideSeconds = state.outsideSeconds + 1
             end
 
-            -- Simpan ke disk jika ada perubahan
-            if hasLoadedCurrentWorld then
-                captureAndSaveConfig(liveWorld)
+            local triggerThreshold = isMenuPickerVisible() and 3 or 4
+            if not (inWorld and not wrongWorld) and state.enabled and #targetClean > 0 and state.outsideSeconds <= triggerThreshold then
+                state.statusText = string.format("Di luar world (%d/%ds)...", state.outsideSeconds, triggerThreshold)
             end
+
+            if updateStatusUI then pcall(updateStatusUI) end
+
+            -- 🚨 TRIGGER REJOIN: Jika terdeteksi keluar world (WorldPicker / Menu / START wrong world)
+            targetClean = sanitizeWorldName(state.targetWorld)
+            if state.enabled and state.outsideSeconds >= triggerThreshold and (not inWorld or wrongWorld) and #targetClean > 0 and not state.isRejoining then
+                performRejoinCycle(targetClean, false)
+            end
+        end)
+        if not okTick then
+            warn("[AutoRejoin] Error loop watchdog: " .. tostring(errTick))
         end
-
-        -- Jalankan ByteNet auto-healer secara periodik
-        pcall(healByteNet)
     end
 end)
 
-genv.PnB_ConfigManager_Cleanup = function()
-    isRunning = false
-    if monitorThread then
-        task.cancel(monitorThread)
-        monitorThread = nil
+-- =========================================================================
+-- 🧹 CLEANUP HANDLER
+-- =========================================================================
+local function cleanup()
+    genv.AutoRejoin_Active = false
+    state.enabled = false
+    state.antiAFK = false
+    for _, conn in ipairs(state.connections) do
+        pcall(function() conn:Disconnect() end)
     end
-    print("[PnB ConfigManager] Guardian dihentikan.")
+    state.connections = {}
+    if state.watchdogThread then pcall(task.cancel, state.watchdogThread) end
+    if state.afkThread then pcall(task.cancel, state.afkThread) end
+    if sg then pcall(function() sg:Destroy() end) end
+    print("[AutoRejoin] Script dihentikan dan dibersihkan.")
 end
 
-print("[PnB ConfigManager] Siap menjaga konfigurasi PnB & Jaringan ByteNet Anda!")
+genv.AutoRejoin_Cleanup = cleanup
+shared.AutoRejoin_Cleanup = cleanup
 
+Hub.registerModule("Rejoin", {
+    isRunning = function() return state.isRejoining == true end,
+    cleanup = function() if genv.AutoRejoin_Cleanup then genv.AutoRejoin_Cleanup() end end,
+})
+
+print("[AutoRejoin] Auto Rejoin & Position Guardian (Ultra Pro V1.0) siap digunakan!")
 
 end})
+
 
 -- =========================================================================
 -- 💾 TAB CONFIG (UI)
 -- =========================================================================
-Hub.define("Config", {order = 3, icon = "💾", label = "Config Save", sub = "Save, load & per-world auto-load", short = "Cfg", theme = false, init = function(Hub, page)
+Hub.define("Config", {order = 3, icon = "💾", label = "Config", sub = "Simpan & auto-load", short = "Cfg", theme = false, init = function(Hub, page)
     local body = mk("ScrollingFrame", page, {
         Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ScrollBarThickness = 3,
         ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
@@ -7863,9 +7637,23 @@ Hub.define("Config", {order = 3, icon = "💾", label = "Config Save", sub = "Sa
             Hub.toast("Opsi ikut tersimpan saat kamu menyimpan config")
         end
     end)
+    local perWorldBtn = mk("TextButton", body, {
+        Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = C.card, Text = "", Font = Enum.Font.GothamBold, TextSize = 10, LayoutOrder = nextOrd(),
+    }, 8)
+    local function refreshPerWorld()
+        local on = Hub.cfg.settings.perWorld == true
+        perWorldBtn.Text = on and "🌍  Simpan & pulihkan config per world: ON" or "🌍  Simpan & pulihkan config per world: OFF"
+        perWorldBtn.TextColor3 = on and C.green or C.sub
+    end
+    perWorldBtn.MouseButton1Click:Connect(function()
+        Hub.cfg.settings.perWorld = not Hub.cfg.settings.perWorld
+        Hub.cfg.saveSettings()
+        refreshPerWorld()
+        Hub.toast(Hub.cfg.settings.perWorld and "Config per world aktif: perubahan disimpan otomatis per world" or "Config per world dimatikan")
+    end)
     mk("TextLabel", body, {
         Size = UDim2.new(1, 0, 0, 72), TextWrapped = true, TextSize = 9, TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd(),
-        Text = "Yang tersimpan: pengaturan modul yang sudah pernah dibuka (block, posisi, arah, mode, tile, delay, pola, seed/pohon) + WORLD saat disimpan. ★ = dimuat otomatis tiap hub jalan dan tiap masuk world. Kalau disconnect lalu hub jalan lagi (autoexecute), bot otomatis join ke world tersimpan (butuh tab Auto Rejoin aktif). Posisi berlaku per world.",
+        Text = "Yang tersimpan: pengaturan PnB (block terpilih, posisi berdiri/stok/drop seed, arah, mode, tile, delay, rejoin) + WORLD saat disimpan. ★ = dimuat otomatis tiap hub jalan dan tiap masuk world. Kalau disconnect lalu hub jalan lagi (autoexecute), bot otomatis join ke world tersimpan (butuh Auto Rejoin PnB aktif). Config per world: tiap world menyimpan pengaturannya sendiri otomatis (block, posisi, tile) dan dipulihkan saat masuk world itu. Posisi berlaku per world.",
     })
 
     local selected: string? = nil
@@ -7965,7 +7753,7 @@ Hub.define("Config", {order = 3, icon = "💾", label = "Config Save", sub = "Sa
         local hasAny = false
         for _ in pairs(data.modules) do hasAny = true break end
         if not hasAny then
-            Hub.toast("⚠ Buka tab PnB / Plant / Harvest dulu sebelum menyimpan")
+            Hub.toast("⚠ Buka tab PnB dulu sebelum menyimpan")
             return
         end
         local ok, err = Hub.cfg.write(name, data)
@@ -7986,6 +7774,7 @@ Hub.define("Config", {order = 3, icon = "💾", label = "Config Save", sub = "Sa
     end)
 
     refreshOptions()
+    refreshPerWorld()
     refreshList()
 end})
 
@@ -8017,7 +7806,7 @@ mk("Frame", header, {Size = UDim2.new(1, 0, 0, 12), Position = UDim2.new(0, 0, 1
 mk("Frame", win, {Size = UDim2.new(1, 0, 0, 1), Position = UDim2.fromOffset(0, HEAD_H), BackgroundColor3 = C.line, ZIndex = 2})
 mk("TextLabel", header, {Size = UDim2.fromOffset(26, HEAD_H), Position = UDim2.fromOffset(12, 0), Text = "◆", TextColor3 = C.accent, TextSize = 20, Font = Enum.Font.GothamBold})
 mk("TextLabel", header, {Size = UDim2.fromOffset(170, 20), Position = UDim2.fromOffset(40, 5), Text = "GROWBLOX HUB", Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left})
-mk("TextLabel", header, {Size = UDim2.fromOffset(170, 14), Position = UDim2.fromOffset(40, 23), Text = "PnB  •  Plant  •  Harvest", TextColor3 = C.sub, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Left})
+mk("TextLabel", header, {Size = UDim2.fromOffset(170, 14), Position = UDim2.fromOffset(40, 23), Text = "PnB  •  Rejoin  •  Config", TextColor3 = C.sub, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Left})
 
 local chip = mk("Frame", header, {Size = UDim2.fromOffset(116, 22), Position = UDim2.new(1, -190, 0, 10), BackgroundColor3 = C.card}, 11)
 stroke(chip, C.line, 1)
@@ -8056,7 +7845,7 @@ stopAllBtn.MouseLeave:Connect(function() stopAllBtn.BackgroundColor3 = Color3.fr
 stopAllBtn.MouseButton1Click:Connect(function() Hub.stopAll() end)
 mk("TextLabel", side, {
     Size = UDim2.new(1, -16, 0, 40), Position = UDim2.new(0, 8, 1, -46),
-    Text = "v2.0  •  RightShift =\ntampil / sembunyi", TextColor3 = C.sub, TextSize = 9, TextWrapped = true,
+    Text = "v1.1  •  RightShift =\ntampil / sembunyi", TextColor3 = C.sub, TextSize = 9, TextWrapped = true,
 })
 
 -- ---------- konten ----------
@@ -8247,7 +8036,17 @@ end
 genv.GrowbloxHub_Cleanup = Hub.cleanup
 
 Hub.open(Hub.order[1])
-print("[GrowbloxHub] Siap. Tab: Auto Rejoin • PnB • Config Save (modul dimuat saat tab dibuka).")
+
+-- modul latar belakang (mis. Auto Rejoin) langsung dimuat tanpa perlu dibuka tabnya
+for _, id in ipairs(Hub.order) do
+    local m = Hub.modules[id]
+    if m.autoInit and not m.loaded and not m.loading then
+        m.loading = true
+        m.loadLabel.Visible = true
+        table.insert(Hub.initQueue, m)
+    end
+end
+print("[GrowbloxHub] Siap. Tab: PnB • Rejoin • Config (modul dimuat saat tab dibuka).")
 
 -- auto-load config: sekarang (saat hub mulai) + setiap kali masuk world (lihat Hub.cfg.startWatcher)
 Hub.cfg.autoloadPending = true
