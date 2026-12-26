@@ -13,18 +13,23 @@ if not game:IsLoaded() then game.Loaded:Wait() end
 -- Penjaga LUNAK: kalau PlaceId berubah (update game / pindah place) script tetap jalan,
 -- hanya memberi peringatan. Tambahkan PlaceId baru ke daftar ini kalau mau peringatannya hilang.
 local KNOWN_PLACE_IDS = {[112863874972771] = true, [113448687145837] = true}
-local KNOWN_GAME_IDS = {[10773501077] = true} -- GameId (universe) Growblox: tetap valid walau PlaceId berganti
+local KNOWN_GAME_IDS = {[10773501077] = true, [10793936695] = true} -- GameId (universe) Growblox: tetap valid walau PlaceId berganti
 if not KNOWN_PLACE_IDS[game.PlaceId] and not KNOWN_GAME_IDS[game.GameId] then
     warn(string.format("[GrowbloxHub] PlaceId %s (GameId %s) belum dikenal, script tetap dijalankan. Pastikan kamu di game Growblox.", tostring(game.PlaceId), tostring(game.GameId)))
 end
 
-local genv = getgenv() :: any
+local genv: any = if type(getgenv) == "function" then getgenv() else _G
 if genv.GrowbloxHub_Cleanup then pcall(genv.GrowbloxHub_Cleanup) end
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
-local CoreGui = game:GetService("CoreGui")
+local okCoreGui, CoreGui = pcall(function() return game:GetService("CoreGui") end)
+if not okCoreGui then CoreGui = nil :: any end
 local lp = Players.LocalPlayer or Players:GetPlayers()[1]
+while not lp do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    lp = Players.LocalPlayer or Players:GetPlayers()[1]
+end
 
 -- 🎨 Palet biru gelap
 local C = {
@@ -40,6 +45,7 @@ local C = {
     accent = Color3.fromRGB(59, 130, 246),
     green = Color3.fromRGB(34, 197, 94),
     red = Color3.fromRGB(239, 68, 68),
+    amber = Color3.fromRGB(245, 158, 11),
     white = Color3.fromRGB(255, 255, 255),
 }
 
@@ -202,7 +208,7 @@ end
 
 function Hub.cfg.sanitize(name: any): string?
     if type(name) ~= "string" then return nil end
-    local s = string.gsub(name, "[^%w%-%_%. ]", "")
+    local s = string.gsub(name, "[^%w%-_%. ]", "")
     s = string.gsub(s, "^%s+", "")
     s = string.gsub(s, "%s+$", "")
     s = string.gsub(s, "%s+", "_")
@@ -557,7 +563,7 @@ function Hub.cfg.autosaveTick(san: string)
     if Hub.cfg.restoredFor ~= san then return end
     local fresh = Hub.cfg.collect(nil)
     local any = false
-    for _ in pairs(fresh.modules) do any = true break end
+    for _ in pairs(fresh.modules) do any = true; break end
     if not any then return end
     local sig = stableSig(fresh.modules)
     if sig == Hub.cfg.lastWorldSig then return end
@@ -627,13 +633,13 @@ if not game:IsLoaded() then
     game.Loaded:Wait()
 end
 
-local set_id = (setthreadidentity or setidentity or function(_) end) :: any
+local set_id: any = (if type(setthreadidentity) == "function" then setthreadidentity elseif type(setidentity) == "function" then setidentity else function(_) end)
 local function elevate()
     pcall(set_id, 7)
 end
 elevate()
 
-local genv = getgenv() :: any
+local genv: any = if type(getgenv) == "function" then getgenv() else _G
 if genv.PnB_Cleanup then
     pcall(genv.PnB_Cleanup)
 elseif shared.PnB_Cleanup then
@@ -642,11 +648,12 @@ end
 
 -- 🧹 Bersihkan GUI lama yang mungkin masih menempel di CoreGui / PlayerGui
 pcall(function()
-    local CoreGui = game:GetService("CoreGui")
-    local lp = game:GetService("Players").LocalPlayer or game:GetService("Players"):GetPlayers()[1]
-    local pGui = lp and lp:FindFirstChild("PlayerGui")
-    for _, parent in ipairs({CoreGui, pGui, gethui and gethui()}) do
-        if parent then
+    local okCg, cg = pcall(function() return game:GetService("CoreGui") end)
+    local lpLocal = game:GetService("Players").LocalPlayer or game:GetService("Players"):GetPlayers()[1]
+    local pGui = lpLocal and lpLocal:FindFirstChild("PlayerGui")
+    local hui = if type(gethui) == "function" then (select(2, pcall(gethui))) else nil
+    for _, parent in ipairs({okCg and cg or nil, pGui, hui}) do
+        if typeof(parent) == "Instance" then
             for _, ch in ipairs(parent:GetChildren()) do
                 if ch:IsA("ScreenGui") and (ch.Name == "PnB_CleanGui" or ch.Name == "PnB_Gui" or ch.Name == "PutAndBreakGui" or string.find(ch.Name, "PnB") or string.find(ch.Name, "PutBreak")) then
                     pcall(function() ch:Destroy() end)
@@ -660,19 +667,45 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local TextChatService = game:GetService("TextChatService")
-local VirtualUser = game:GetService("VirtualUser")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local okVu, VirtualUser: any = pcall(function() return game:GetService("VirtualUser") end)
+if not okVu then VirtualUser = nil end
+local okVim, VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end)
+local keyPressFn: any = rawget(genv, "keypress")
+local keyReleaseFn: any = rawget(genv, "keyrelease")
 
 local function sendKeySafe(key: Enum.KeyCode, isDown: boolean)
     elevate()
-    pcall(function()
-        VirtualInputManager:SendKeyEvent(isDown, key, false, game)
-    end)
+    local okSend = false
+    if okVim and VirtualInputManager then
+        okSend = pcall(function()
+            VirtualInputManager:SendKeyEvent(isDown, key, false, game)
+        end)
+    end
+    if not okSend then
+        local vk: number? = if key == Enum.KeyCode.D then 0x44 elseif key == Enum.KeyCode.A then 0x41 elseif key == Enum.KeyCode.W then 0x57 elseif key == Enum.KeyCode.S then 0x53 elseif key == Enum.KeyCode.Return then 0x0D elseif key == Enum.KeyCode.Space then 0x20 else nil
+        if vk then
+            if isDown and type(keyPressFn) == "function" then
+                pcall(keyPressFn, vk)
+            elseif not isDown and type(keyReleaseFn) == "function" then
+                pcall(keyReleaseFn, vk)
+            end
+        end
+    end
 end
 local lp = Players.LocalPlayer or Players:GetPlayers()[1]
+while not lp do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    lp = Players.LocalPlayer or Players:GetPlayers()[1]
+end
 
 local r = require :: any
-local getconns = (getconnections :: any)
+local getconns: any = if type(getconnections) == "function" then getconnections else nil
+
+local function safeGetGc(includeTables: boolean): (boolean, any)
+    if type(getgc) ~= "function" then return false, nil end
+    local gcFn: any = getgc
+    return pcall(gcFn, includeTables)
+end
 
 -- 🛡️ Bulletproof Safe Upvalue Readers (Kebal terhadap C-closure & missing islclosure)
 local function safeGetUpvalue(fn: any, index: number): any
@@ -702,12 +735,45 @@ local updateStatusLabel: any = nil
 local updatePickButton: any = nil
 local isScanningDrops: boolean = false
 local lastScanTime: number = 0
+local pnbScriptAlive: boolean = true
+local TileSize: number = 64
+
+local function isMenuOverlayVisible(): boolean
+    local pGui = lp and lp:FindFirstChild("PlayerGui")
+    local mGui = pGui and pGui:FindFirstChild("MenuGui")
+    if not mGui or (mGui :: any).Enabled ~= true then
+        return false
+    end
+    local wp = mGui:FindFirstChild("WorldPicker")
+    if wp and wp:IsA("GuiObject") and wp.Visible == true then
+        return true
+    end
+    local mn = mGui:FindFirstChild("Menu")
+    if mn and mn:IsA("GuiObject") and mn.Visible == true then
+        return true
+    end
+    return false
+end
+
+local function isAutoRejoinTransitioning(): boolean
+    local ar = genv.AutoRejoin_State or shared.AutoRejoin_State
+    if type(ar) == "table" then
+        if ar.isRejoining or ar.isWalking or ar.warpInFlight then
+            return true
+        end
+        if type(ar.serverTeleportingUntil) == "number" and os.clock() < ar.serverTeleportingUntil then
+            return true
+        end
+    end
+    return false
+end
 
 -- =========================================================================
 -- 🛡️ BULLETPROOF ANTI-AFK & AUTO-RECONNECT ENGINE (100% UNBEATABLE)
 -- =========================================================================
 -- 1. Nonaktifkan SEMUA koneksi internal Roblox pada signal Idled (Mencegah Error 268/288 20 menit)
 local function disableRobloxIdledConnections()
+    if not getconns then return end
     pcall(function()
         local player = lp or Players.LocalPlayer or Players:GetPlayers()[1]
         if player and player.Idled then
@@ -730,14 +796,16 @@ pcall(function()
         player.Idled:Connect(function()
             elevate()
             disableRobloxIdledConnections()
-            pcall(function()
-                VirtualUser:CaptureController()
-                local cam = workspace.CurrentCamera
-                local cf = cam and cam.CFrame or CFrame.new()
-                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-                task.wait(0.04)
-                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-            end)
+            if VirtualUser then
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    local cam = workspace.CurrentCamera
+                    local cf = cam and cam.CFrame or CFrame.new()
+                    VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                    task.wait(0.04)
+                    VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+                end)
+            end
         end)
     end
 end)
@@ -746,18 +814,23 @@ end)
 if not genv.PnB_AntiAFK_Active then
     genv.PnB_AntiAFK_Active = true
     task.spawn(function()
-        while true do
+        while pnbScriptAlive do
             task.wait(20)
-            elevate()
-            disableRobloxIdledConnections()
-            pcall(function()
-                VirtualUser:CaptureController()
-                local cam = workspace.CurrentCamera
-                local cf = cam and cam.CFrame or CFrame.new()
-                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-                task.wait(0.04)
-                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-            end)
+            if not pnbScriptAlive then break end
+            if not isAutoRejoinTransitioning() then
+                elevate()
+                disableRobloxIdledConnections()
+                if VirtualUser then
+                    pcall(function()
+                        VirtualUser:CaptureController()
+                        local cam = workspace.CurrentCamera
+                        local cf = cam and cam.CFrame or CFrame.new()
+                        VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                        task.wait(0.04)
+                        VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+                    end)
+                end
+            end
         end
     end)
 end
@@ -768,16 +841,16 @@ local function setupAutoReconnectPrompt()
 end
 pcall(setupAutoReconnectPrompt)
 
--- 4. Micro-Movement Server Keep-Alive (Mencegah kick inactivity dari server world Growblox)
+-- 4. Micro-Movement Server Keep-Alive (HANYA aktif jika user menyalakan keepAliveTwitch; default OFF agar karakter diam pas di tengah)
 if not genv.PnB_WorldKeepAlive then
     genv.PnB_WorldKeepAlive = true
     task.spawn(function()
-        while true do
+        while pnbScriptAlive do
             task.wait(35)
+            if not pnbScriptAlive then break end
             elevate()
-            -- Lakukan micro-twitch saat bot idle di world (tidak sedang autoPnB, tidak sedang relokasi drop seed atau rejoining)
             local curState = genv.PnB_State
-            if curState and not curState.autoPnB and not curState.isRelocating and not curState.isRejoining then
+            if curState and curState.keepAliveTwitch == true and not curState.autoPnB and not curState.isRelocating and not curState.isRejoining and not isAutoRejoinTransitioning() and not isMenuOverlayVisible() then
                 pcall(function()
                     sendKeySafe(Enum.KeyCode.D, true)
                     task.wait(0.02)
@@ -809,118 +882,151 @@ local function createDefaultWriter()
     return {cursor = 0, size = 256, references = {}, buff = buffer.create(256)}
 end
 
-local function healByteNetFull(): boolean
+local cachedByteNetClient: any = nil
+local cachedOrigSR: any = nil
+local cachedOrigSU: any = nil
+local cachedByteNetHbFn: any = nil
+local lastByteNetScanAt: number = 0
+
+local function isInvalidWriter(w: any): boolean
+    return w == nil or type(w) ~= "table" or rawget(w, "cursor") == nil or rawget(w, "buff") == nil
+end
+
+local function guardByteNetClientTable(t: any): boolean
+    if type(t) ~= "table" then return false end
+    local sr = rawget(t, "sendReliable")
+    local su = rawget(t, "sendUnreliable")
+    if type(sr) ~= "function" or type(su) ~= "function" then return false end
+
+    cachedByteNetClient = t
     local healed = false
+    local checkSR = cachedOrigSR or sr
+    local checkSU = cachedOrigSU or su
 
-    -- 🌟 LAPIS 1: Direct Module Table Discovery & Protection via getgc(true)
-    if getgc then
-        pcall(function()
-            local gcs = getgc(true)
-            if type(gcs) == "table" then
-                for _, t in ipairs(gcs) do
-                    if type(t) == "table" and type(rawget(t, "sendReliable")) == "function" and type(rawget(t, "sendUnreliable")) == "function" and type(rawget(t, "start")) == "function" then
-                        local sr = rawget(t, "sendReliable")
-                        local su = rawget(t, "sendUnreliable")
+    if not rawget(t, "__pnb_guard_installed") then
+        local ok1, u1 = pcall(debug.getupvalue, sr, 1)
+        if ok1 and isInvalidWriter(u1) then
+            pcall(debug.setupvalue, sr, 1, createDefaultWriter())
+            healed = true
+        end
+        local ok2, u2 = pcall(debug.getupvalue, su, 1)
+        if ok2 and isInvalidWriter(u2) then
+            pcall(debug.setupvalue, su, 1, createDefaultWriter())
+            healed = true
+        end
 
-                        -- Cek & Pulihkan Upvalue 1 pada sendReliable (u33)
-                        local ok1, u1 = pcall(debug.getupvalue, sr, 1)
-                        if ok1 and (u1 == nil or type(u1) ~= "table" or rawget(u1, "cursor") == nil) then
-                            pcall(debug.setupvalue, sr, 1, createDefaultWriter())
-                            healed = true
-                        end
+        rawset(t, "__pnb_guard_installed", true)
+        cachedOrigSR = sr
+        cachedOrigSU = su
 
-                        -- Cek & Pulihkan Upvalue 1 pada sendUnreliable (u35)
-                        local ok2, u2 = pcall(debug.getupvalue, su, 1)
-                        if ok2 and (u2 == nil or type(u2) ~= "table" or rawget(u2, "cursor") == nil) then
-                            pcall(debug.setupvalue, su, 1, createDefaultWriter())
-                            healed = true
-                        end
-
-                        -- Pasang Self-Healing Guard Wrapper (Mencegah error berulang selamanya)
-                        if not rawget(t, "__pnb_guard_installed") then
-                            rawset(t, "__pnb_guard_installed", true)
-                            local origSR = sr
-                            local origSU = su
-
-                            t.sendReliable = function(a1, a2, a3)
-                                local okCall, _ = pcall(origSR, a1, a2, a3)
-                                if not okCall then
-                                    local okU, curU = pcall(debug.getupvalue, origSR, 1)
-                                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
-                                        pcall(debug.setupvalue, origSR, 1, createDefaultWriter())
-                                    end
-                                end
-                                return okCall
-                            end
-
-                            t.sendUnreliable = function(a1, a2, a3)
-                                local okCall, _ = pcall(origSU, a1, a2, a3)
-                                if not okCall then
-                                    local okU, curU = pcall(debug.getupvalue, origSU, 1)
-                                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
-                                        pcall(debug.setupvalue, origSU, 1, createDefaultWriter())
-                                    end
-                                end
-                                return okCall
-                            end
-                        end
-                        break -- Modul ByteNet process.client unik (hanya 1 instance), selesai
-                    end
+        t.sendReliable = function(a1, a2, a3)
+            local okCall, r1, r2 = pcall(sr, a1, a2, a3)
+            if not okCall then
+                local okU, curU = pcall(debug.getupvalue, sr, 1)
+                if not okU or isInvalidWriter(curU) then
+                    pcall(debug.setupvalue, sr, 1, createDefaultWriter())
                 end
+                return nil
+            end
+            return r1, r2
+        end
+
+        t.sendUnreliable = function(a1, a2, a3)
+            local okCall, r1, r2 = pcall(su, a1, a2, a3)
+            if not okCall then
+                local okU, curU = pcall(debug.getupvalue, su, 1)
+                if not okU or isInvalidWriter(curU) then
+                    pcall(debug.setupvalue, su, 1, createDefaultWriter())
+                end
+                return nil
+            end
+            return r1, r2
+        end
+    else
+        local ok1, u1 = pcall(debug.getupvalue, checkSR, 1)
+        if ok1 and type(u1) == "table" and rawget(u1, "buff") ~= nil and rawget(u1, "cursor") == nil then
+            u1.cursor = 0
+            healed = true
+        end
+        local ok2, u2 = pcall(debug.getupvalue, checkSU, 1)
+        if ok2 and type(u2) == "table" and rawget(u2, "buff") ~= nil and rawget(u2, "cursor") == nil then
+            u2.cursor = 0
+            healed = true
+        end
+    end
+
+    genv.__GrowbloxByteNetGuarded = true
+    return healed
+end
+
+local function checkByteNetHeartbeatFn(fn: any): boolean
+    if typeof(fn) ~= "function" or (islclosure ~= nil and not islclosure(fn)) then
+        return false
+    end
+    local healed = false
+    local ok1, u1 = pcall(debug.getupvalue, fn, 1)
+    if ok1 and (u1 == nil or (type(u1) == "table" and rawget(u1, "buff") ~= nil and rawget(u1, "cursor") == nil)) then
+        if u1 == nil then
+            pcall(debug.setupvalue, fn, 1, createDefaultWriter())
+        else
+            u1.cursor = 0
+        end
+        healed = true
+    end
+    local ok3, u3 = pcall(debug.getupvalue, fn, 3)
+    if ok3 and (u3 == nil or (type(u3) == "table" and rawget(u3, "buff") ~= nil and rawget(u3, "cursor") == nil)) then
+        if u3 == nil then
+            pcall(debug.setupvalue, fn, 3, createDefaultWriter())
+        else
+            u3.cursor = 0
+        end
+        healed = true
+    end
+    return healed
+end
+
+local function healByteNet(allowGcFallback: boolean?): boolean
+    local healed = false
+    if cachedByteNetClient and type(rawget(cachedByteNetClient, "sendReliable")) == "function" then
+        if guardByteNetClientTable(cachedByteNetClient) then healed = true end
+        if cachedByteNetHbFn and checkByteNetHeartbeatFn(cachedByteNetHbFn) then healed = true end
+        return healed
+    end
+    if isAutoRejoinTransitioning() then return false end
+
+    local now = os.clock()
+    if lastByteNetScanAt ~= 0 and (now - lastByteNetScanAt) < (if allowGcFallback == true then 3.0 else 10.0) then
+        return false
+    end
+    lastByteNetScanAt = now
+
+    if type(filtergc) == "function" then
+        pcall(function()
+            local found = (filtergc :: any)("table", { Keys = { "sendReliable", "sendUnreliable", "start" } }, true)
+            if type(found) == "table" and guardByteNetClientTable(found) then
+                healed = true
             end
         end)
     end
 
-    -- 🌟 LAPIS 2: Scan RunService.Heartbeat Connections via getconnections
-    if getconnections and RunService then
+    if getconns and RunService then
         pcall(function()
-            local ok, hConns = pcall(getconnections, RunService.Heartbeat)
+            local rNet = ReplicatedStorage:FindFirstChild("ByteNetReliable")
+            local uNet = ReplicatedStorage:FindFirstChild("ByteNetUnreliable")
+            if not rNet and not uNet then return end
+            local ok, hConns = pcall(getconns, RunService.Heartbeat)
             if ok and type(hConns) == "table" then
                 for _, conn in ipairs(hConns) do
                     local fn = conn.Function or (conn.State and conn.State.Function)
                     if fn and typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
                         local okInfo, info = pcall(debug.getinfo, fn)
                         local nups = (okInfo and info and info.nups) or 0
-                        for i = 1, nups do
-                            local okVal, val = pcall(debug.getupvalue, fn, i)
-                            if okVal then
-                                if val == nil then
-                                    local okAdj, adj = pcall(debug.getupvalue, fn, i + 1)
-                                    if okAdj and typeof(adj) == "Instance" and (adj:IsA("RemoteEvent") or adj:IsA("UnreliableRemoteEvent")) then
-                                        pcall(debug.setupvalue, fn, i, createDefaultWriter())
-                                        healed = true
-                                    end
-                                elseif type(val) == "table" and rawget(val, "cursor") == nil and rawget(val, "buff") ~= nil then
-                                    val.cursor = 0
-                                    healed = true
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end)
-    end
-
-    -- 🌟 LAPIS 3: Deep Scan Function Closures via getgc(false)
-    if getgc then
-        pcall(function()
-            local fns = getgc(false)
-            if type(fns) == "table" then
-                for _, fn in ipairs(fns) do
-                    if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                        local okInfo, info = pcall(debug.getinfo, fn)
-                        local nups = (okInfo and info and info.nups) or 0
-                        if nups >= 2 then
-                            for i = 1, nups - 1 do
-                                local okAdj, adj = pcall(debug.getupvalue, fn, i + 1)
-                                if okAdj and typeof(adj) == "Instance" and (adj:IsA("RemoteEvent") or adj:IsA("UnreliableRemoteEvent")) then
-                                    local okVal, val = pcall(debug.getupvalue, fn, i)
-                                    if okVal and (val == nil or (type(val) == "table" and rawget(val, "cursor") == nil)) then
-                                        pcall(debug.setupvalue, fn, i, createDefaultWriter())
-                                        healed = true
-                                    end
-                                end
+                        if nups >= 4 then
+                            local ok2, u2 = pcall(debug.getupvalue, fn, 2)
+                            if ok2 and typeof(u2) == "Instance" and (u2 == rNet or u2 == uNet) then
+                                cachedByteNetHbFn = fn
+                                if checkByteNetHeartbeatFn(fn) then healed = true end
+                                break
                             end
                         end
                     end
@@ -931,41 +1037,31 @@ local function healByteNetFull(): boolean
 
     return healed
 end
-
--- ⚡ PATCH PERFORMA: scan getgc penuh sangat berat (dulu dijalankan 5x/detik = lag).
--- Sekarang: normal tiap 15 detik, dipaksa (setelah error) minimal tiap 2 detik.
--- Guard wrapper sendReliable/sendUnreliable tetap menyembuhkan seketika saat serializer error.
-local bnLastFull = 0
-local function healByteNet(force: boolean?): boolean
-    local now = os.clock()
-    if now - bnLastFull < (force == true and 2 or 15) then return false end
-    bnLastFull = now
-    return healByteNetFull()
-end
-healByteNet(true)
+pcall(function() healByteNet(true) end)
 
 task.spawn(function()
-    while true do
+    while pnbScriptAlive do
         task.wait(5)
-        healByteNet()
+        if not pnbScriptAlive then break end
+        if not isAutoRejoinTransitioning() then
+            pcall(function() healByteNet(false) end)
+        end
     end
 end)
 
-local WorldRemotes = ReplicatedStorage:FindFirstChild("WorldRemotes") :: any
-
 local function findWorldFromAnySource(): any
-    if getgc then
-        local ok, gcList = pcall(getgc, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" and rawget(v, "fg") and rawget(v, "bg") and rawget(v, "goTo") and rawget(v, "touchBlocks") then
-                    return v
-                end
-            end
+    if type(filtergc) == "function" and not isAutoRejoinTransitioning() then
+        local okF, foundW = pcall(filtergc :: any, "table", { Keys = { "fg", "bg", "goTo", "touchBlocks" } }, true)
+        if okF and type(foundW) == "table" then
+            return foundW
+        end
+        local okF2, foundW2 = pcall(filtergc :: any, "table", { Keys = { "fg", "bg", "goTo" } }, true)
+        if okF2 and type(foundW2) == "table" then
+            return foundW2
         end
     end
-    if getconnections and RunService then
-        local ok, rConns = pcall(getconnections, RunService.RenderStepped)
+    if getconns and RunService then
+        local ok, rConns = pcall(getconns, RunService.RenderStepped)
         if ok and rConns then
             for _, c in ipairs(rConns) do
                 local fn = c.Function
@@ -991,64 +1087,41 @@ local function findWorldFromAnySource(): any
             end
         end
     end
-    if WorldRemotes and getconnections then
-        for _, child in ipairs(WorldRemotes:GetChildren()) do
-            if child:IsA("RemoteEvent") then
-                local ok, conns = pcall(getconnections, child.OnClientEvent)
-                if ok and conns and #conns > 0 then
-                    for _, c in ipairs(conns) do
-                        local fn = c.Function
-                        if fn and typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                            local okInfo, info = pcall(debug.getinfo, fn)
-                            local nups = (okInfo and info and info.nups) or 0
-                            for i = 1, nups do
-                                local up = safeGetUpvalue(fn, i)
-                                if type(up) == "table" and rawget(up, "fg") and rawget(up, "bg") and rawget(up, "goTo") then
-                                    return up
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
     return nil
 end
 
 local World = findWorldFromAnySource()
 if not World then
-    print("[PnB] Menunggu pemain masuk ke World...")
-    -- PATCH: getgc di Delta kadang kosong di panggilan pertama, coba ulang
-    for _ = 1, 15 do
-        task.wait(1)
-        World = findWorldFromAnySource()
-        if World then break end
+    print("[PnB] World belum aktif saat start (Lobby/Menu) — UI tetap dimuat & siap auto-bind saat masuk world.")
+end
+
+-- Hormati placedAt & punchReady alami engine (tidak menimpa World.placedAt)
+local function waitTileSettledAndReady(layer: string, tx: number, ty: number)
+    if not World then return end
+    if type(World.placedAt) == "table" and type(World.w) == "number" then
+        local lMap = World.placedAt[layer]
+        if type(lMap) == "table" then
+            local ts = lMap[ty * World.w + tx]
+            if type(ts) == "number" then
+                local rem = (ts + 0.312) - os.clock()
+                if rem > 0 and rem <= 0.45 then
+                    task.wait(rem)
+                end
+            end
+        end
+    end
+    local readyAt = math.max(tonumber(World.punchReady) or 0, tonumber(World.actAt) or 0)
+    local gap = readyAt - os.clock()
+    if gap > 0 and gap <= 0.45 then
+        task.wait(gap)
     end
 end
 
--- 🛡️ Bypass 0.30s Placement Debounce:
--- Cegah setTile / tileChanged dari mengunci pukulan balok yang baru ditaruh
-if World then
-    local dummyFg = setmetatable({}, {__index = function() return 0 end, __newindex = function() end})
-    local dummyBg = setmetatable({}, {__index = function() return 0 end, __newindex = function() end})
-    World.placedAt = {fg = dummyFg, bg = dummyBg}
-end
-
 -- =========================================================================
--- 🌟 GROWBLOX CORE APP CONTEXT RESOLVER (v1210 & v1945 Compatible)
+-- 🌟 GROWBLOX CORE APP CONTEXT RESOLVER (v1210 / v1945 / v916 Compatible)
 -- =========================================================================
--- Di Growblox, tabel context root permainan (u2224 / a1) disimpan sebagai Upvalue 1
--- pada method-method internal World (backpackNow, takeDrop, drawWeather, dll).
--- App context ini menyediakan akses langsung & instan (<0.001ms) ke:
---   .inv (live Inventory instance dengan .slots)
---   .Items (tabel ItemDB lengkap)
---   .ItemIcon (modul render ikon)
---   .px, .py (koordinat sub-tile live karakter)
---   .drops (tabel live seluruh drop di world)
---   .Sfx (modul sound effect)
---   .setDropCount, .touchesDrop, .flyToBackpack
 local App: any = nil
+local lastAppGcScanAt = 0
 local function resolveAppContext(): any
     if App and type(App) == "table" and (App.inv or App.Items or App.world) then
         return App
@@ -1081,13 +1154,61 @@ local function resolveAppContext(): any
             end
         end
     end
-    if getgc then
-        local ok, objs = pcall(getgc, false)
-        if ok and type(objs) == "table" then
-            for _, v in ipairs(objs) do
-                if type(v) == "table" and rawget(v, "px") and rawget(v, "py") and rawget(v, "inv") and rawget(v, "world") then
-                    App = v
-                    return App
+    if type(filtergc) == "function" and not isAutoRejoinTransitioning() then
+        local okI, vI = pcall(filtergc :: any, "table", { Keys = { "inv", "Items", "ItemIcon" } }, true)
+        if okI and type(vI) == "table" then
+            App = vI
+            return App
+        end
+        local okF, v = pcall(filtergc :: any, "table", { Keys = { "px", "py", "inv", "world" } }, true)
+        if okF and type(v) == "table" then
+            App = v
+            return App
+        end
+    end
+    if getconns and RunService then
+        local okR, rConns = pcall(getconns, RunService.RenderStepped)
+        if okR and type(rConns) == "table" then
+            for _, c in ipairs(rConns) do
+                local fn = c and (c.Function or (c.State and c.State.Function))
+                if type(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okInfo, info = pcall(debug.getinfo, fn)
+                    local nups = (okInfo and info and info.nups) or 0
+                    for i = 1, math.min(nups, 16) do
+                        local u = safeGetUpvalue(fn, i)
+                        if type(u) == "table" and rawget(u, "Items") and rawget(u, "inv") and (rawget(u, "ItemIcon") or rawget(u, "world")) then
+                            App = u
+                            return App
+                        elseif typeof(u) == "function" and (islclosure == nil or islclosure(u)) then
+                            for j = 1, 10 do
+                                local sub = safeGetUpvalue(u, j)
+                                if type(sub) == "table" and rawget(sub, "Items") and rawget(sub, "inv") and (rawget(sub, "ItemIcon") or rawget(sub, "world")) then
+                                    App = sub
+                                    return App
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if getgc and World and type(filtergc) ~= "function" and not isAutoRejoinTransitioning() then
+        local now = os.clock()
+        if lastAppGcScanAt == 0 or (now - lastAppGcScanAt) >= 10.0 then
+            lastAppGcScanAt = now
+            local ok, objs = safeGetGc(false)
+            if ok and type(objs) == "table" then
+                for _, v in ipairs(objs) do
+                    if type(v) == "function" and (islclosure == nil or islclosure(v)) then
+                        for i = 1, 6 do
+                            local u = safeGetUpvalue(v, i)
+                            if type(u) == "table" and rawget(u, "Items") and rawget(u, "inv") and rawget(u, "world") then
+                                App = u
+                                return App
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -1233,34 +1354,26 @@ local function refreshBackpackReference(force: boolean?): any
             for _, up in pairs(safeGetUpvalues(invUI.current.onWear)) do
                 if type(up) == "table" and up.slots and up.capacity then
                     backpack = up
-                    return backpack
+                    break
                 end
             end
         end)
         if backpack and type(backpack.slots) == "table" then return backpack end
     end
 
-    -- Source 6/7: pindai seluruh heap getgc(true) = SANGAT berat (penyebab FPS turun kalau gagal terus).
-    -- Dibatasi: maks 1x per 30 detik (dipaksa: 8 detik), cukup 1 lintasan (strict dulu, lalu relaxed).
+    -- Source 6: filtergc matching slots & capacity (bebas getgc(true))
     local nowH = os.clock()
-    if getgc and (nowH - lastHeapScan) > (force and 8 or 30) then
+    if type(filtergc) == "function" and (nowH - lastHeapScan) > (force and 2 or 12) then
         lastHeapScan = nowH
-        local okG, objs = pcall(getgc, true)
-        if okG and type(objs) == "table" then
-            local relaxed = nil
-            for _, v in ipairs(objs) do
-                if type(v) == "table" and type(rawget(v, "slots")) == "table" and type(rawget(v, "capacity")) == "number" then
-                    if rawget(v, "selected") ~= nil or v.select ~= nil then
-                        backpack = v
-                        return backpack
-                    end
-                    relaxed = relaxed or v
-                end
-            end
-            if relaxed and not backpack then
-                backpack = relaxed
-                return backpack
-            end
+        local okF1, inv1 = pcall(filtergc :: any, "table", { Keys = { "slots", "capacity", "selected" } }, true)
+        if okF1 and type(inv1) == "table" and type(rawget(inv1, "slots")) == "table" then
+            backpack = inv1
+            return backpack
+        end
+        local okF2, inv2 = pcall(filtergc :: any, "table", { Keys = { "slots", "capacity", "select" } }, true)
+        if okF2 and type(inv2) == "table" and type(rawget(inv2, "slots")) == "table" then
+            backpack = inv2
+            return backpack
         end
     end
 
@@ -1312,18 +1425,18 @@ local Roles: any = nil
 local AreaLock: any = nil
 local Net: any = nil
 
-local function ensureItemDB(): any
+local function ensureItemDB(_force: boolean?): any
     if ItemDB and rawget(ItemDB, 2) then return ItemDB end
 
-    -- Source 0: App Context (Instant <0.001ms di Growblox v1210 / v1945 / v2003)
+    -- Source 0: App Context (Instant <0.001ms di Growblox v1210 / v1945 / v2003 / v916)
     local app = resolveAppContext()
     if app and type(app.Items) == "table" and rawget(app.Items, 2) then
         ItemDB = app.Items
         return ItemDB
     end
 
-    -- Source 1: SharedFolder (ReplicatedStorage.Shared.ItemDB - Direct & Instant require)
-    local SharedFolder = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 2)
+    -- Source 1: SharedFolder (non-blocking tanpa WaitForChild 2 detik)
+    local SharedFolder = ReplicatedStorage:FindFirstChild("Shared")
     if SharedFolder and SharedFolder:FindFirstChild("ItemDB") then
         pcall(function() ItemDB = r(SharedFolder.ItemDB) end)
         if ItemDB and rawget(ItemDB, 2) then return ItemDB end
@@ -1347,7 +1460,8 @@ local function ensureItemDB(): any
                     local req = r(mod)
                     if type(req) == "table" and rawget(req, 2) then ItemDB = req end
                 end
-                if not ItemDB and rawget(sTable, 2) and type(rawget(sTable, 2)) == "table" and rawget(rawget(sTable, 2), "name") == "Dirt" then
+                local sEntry2 = not ItemDB and rawget(sTable, 2) or nil
+                if type(sEntry2) == "table" and rawget(sEntry2, "name") == "Dirt" then
                     ItemDB = sTable
                 end
             end)
@@ -1365,7 +1479,8 @@ local function ensureItemDB(): any
     if invUI and invUI.mount then
         pcall(function()
             local u15 = safeGetUpvalue(invUI.mount, 15)
-            if type(u15) == "table" and rawget(u15, 2) and rawget(rawget(u15, 2), "name") == "Dirt" then
+            local u15Entry2 = type(u15) == "table" and rawget(u15, 2) or nil
+            if type(u15Entry2) == "table" and rawget(u15Entry2, "name") == "Dirt" then
                 ItemDB = u15
             end
         end)
@@ -1375,7 +1490,8 @@ local function ensureItemDB(): any
     -- Source 5: hitFn upvalues (live game engine)
     if hitFn then
         for _, up in ipairs(safeGetUpvalues(hitFn)) do
-            if type(up) == "table" and rawget(up, 2) and type(rawget(up, 2)) == "table" and rawget(rawget(up, 2), "name") == "Dirt" then
+            local upEntry2 = type(up) == "table" and rawget(up, 2) or nil
+            if type(upEntry2) == "table" and rawget(upEntry2, "name") == "Dirt" then
                 ItemDB = up
                 return ItemDB
             end
@@ -1393,9 +1509,27 @@ local function ensureItemDB(): any
         if ItemDB and rawget(ItemDB, 2) then return ItemDB end
     end
 
-    -- Source 7: getgc(false) closure search (turning, set, pop - fast fallback)
-    if getgc then
-        local okF, fns = pcall(getgc, false)
+    -- Source 7: filtergc / getgc(false) closure search (bebas getgc(true))
+    if type(filtergc) == "function" and not isAutoRejoinTransitioning() then
+        local okF, fns = pcall(filtergc :: any, "function", { Name = "turning" }, false)
+        if okF and type(fns) == "table" then
+            for _, fn in ipairs(fns) do
+                if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okInfo, info = pcall(debug.getinfo, fn)
+                    local nups = (okInfo and info and info.nups) or 0
+                    for i = 1, nups do
+                        local u = safeGetUpvalue(fn, i)
+                        local uEntry2 = type(u) == "table" and rawget(u, 2) or nil
+                        if type(uEntry2) == "table" and rawget(uEntry2, "name") == "Dirt" then
+                            ItemDB = u
+                            return ItemDB
+                        end
+                    end
+                end
+            end
+        end
+    elseif type(filtergc) ~= "function" and getgc and not isAutoRejoinTransitioning() then
+        local okF, fns = safeGetGc(false)
         if okF and type(fns) == "table" then
             for _, fn in ipairs(fns) do
                 if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
@@ -1405,7 +1539,8 @@ local function ensureItemDB(): any
                         local nups = (okInfo and info and info.nups) or 0
                         for i = 1, nups do
                             local u = safeGetUpvalue(fn, i)
-                            if type(u) == "table" and rawget(u, 2) and type(rawget(u, 2)) == "table" and rawget(rawget(u, 2), "name") == "Dirt" then
+                            local uEntry2 = type(u) == "table" and rawget(u, 2) or nil
+                            if type(uEntry2) == "table" and rawget(uEntry2, "name") == "Dirt" then
                                 ItemDB = u
                                 return ItemDB
                             end
@@ -1416,42 +1551,30 @@ local function ensureItemDB(): any
         end
     end
 
-    -- Source 8: getgc(true) dengan rawget (100% Kebal Metamethod / Signal Error)
-    if getgc then
-        local ok, gcList = pcall(getgc, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" then
-                    local d = rawget(v, 2)
-                    if type(d) == "table" and rawget(d, "name") == "Dirt" then
-                        local l = rawget(v, 4)
-                        if type(l) == "table" and rawget(l, "name") == "Lava" then
-                            ItemDB = v
-                            return ItemDB
-                        end
-                    end
-                end
-            end
-        end
-    end
     return ItemDB
 end
 
-local function ensureItemIcon(): any
-    if ItemIcon and type(ItemIcon.new) == "function" then return ItemIcon end
+local function ensureItemIcon(_force: boolean?): any
+    if ItemIcon and type(rawget(ItemIcon, "new")) == "function" and type(rawget(ItemIcon, "set")) == "function" and type(rawget(ItemIcon, "setImage")) == "function" then
+        return ItemIcon
+    end
+    ItemIcon = nil
 
-    -- Source 0: App Context (Instant <0.001ms di Growblox v2003)
+    -- Source 0: App Context (Instant <0.001ms)
     local app = resolveAppContext()
-    if app and type(app.ItemIcon) == "table" and type(rawget(app.ItemIcon, "new")) == "function" then
+    if app and type(app.ItemIcon) == "table" and type(rawget(app.ItemIcon, "new")) == "function" and type(rawget(app.ItemIcon, "setImage")) == "function" then
         ItemIcon = app.ItemIcon
         return ItemIcon
     end
 
-    -- Source 1: SharedFolder
-    local SharedFolder = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 2)
+    -- Source 1: SharedFolder (non-blocking)
+    local SharedFolder = ReplicatedStorage:FindFirstChild("Shared")
     if SharedFolder and SharedFolder:FindFirstChild("ItemIcon") then
         pcall(function() ItemIcon = r(SharedFolder.ItemIcon) end)
-        if ItemIcon and type(ItemIcon.new) == "function" then return ItemIcon end
+        if ItemIcon and type(rawget(ItemIcon, "new")) == "function" and type(rawget(ItemIcon, "setImage")) == "function" then
+            return ItemIcon
+        end
+        ItemIcon = nil
     end
 
     -- Source 2: shared table scan
@@ -1461,50 +1584,46 @@ local function ensureItemIcon(): any
                 local mod = rawget(sTable, "ItemIcon") or (sTable.FindFirstChild and sTable:FindFirstChild("ItemIcon")) or rawget(sTable, "XvvW1zTmyjk")
                 if mod then
                     local req = r(mod)
-                    if type(req) == "table" and type(rawget(req, "new")) == "function" then ItemIcon = req end
+                    if type(req) == "table" and type(rawget(req, "new")) == "function" and type(rawget(req, "setImage")) == "function" then
+                        ItemIcon = req
+                    end
                 end
-                if not ItemIcon and type(rawget(sTable, "new")) == "function" and type(rawget(sTable, "set")) == "function" then
+                if not ItemIcon and type(rawget(sTable, "new")) == "function" and type(rawget(sTable, "set")) == "function" and type(rawget(sTable, "setImage")) == "function" then
                     ItemIcon = sTable
                 end
             end)
-            if ItemIcon and type(ItemIcon.new) == "function" then return ItemIcon end
+            if ItemIcon and type(rawget(ItemIcon, "new")) == "function" and type(rawget(ItemIcon, "setImage")) == "function" then
+                return ItemIcon
+            end
+            ItemIcon = nil
         end
     end
 
-    -- Source 3: Direct getgc(true) table scan (Paling ampuh di v2003 seperti di auto_harvest.luau)
-    if getgc then
-        local ok, gcList = pcall(getgc, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" and type(rawget(v, "new")) == "function" and type(rawget(v, "set")) == "function" then
-                    ItemIcon = v
-                    return ItemIcon
-                end
-            end
+    -- Source 3: filtergc khusus modul ItemIcon asli (harus punya setImage agar tidak salah ambil modul Emote)
+    if type(filtergc) == "function" and not isAutoRejoinTransitioning() then
+        local okI, v = pcall(filtergc :: any, "table", { Keys = { "new", "set", "setImage" } }, true)
+        if okI and type(v) == "table" and type(rawget(v, "new")) == "function" and type(rawget(v, "set")) == "function" and type(rawget(v, "setImage")) == "function" then
+            ItemIcon = v
+            return ItemIcon
         end
     end
 
     return ItemIcon
 end
-ensureItemIcon()
 
-local function ensureNet(): any
+local function ensureNet(_force: boolean?): any
     if Net and rawget(Net, "drop") then return Net end
-    if getgc then
-        local ok, gcList = pcall(getgc, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" and rawget(v, "treeChanged") and rawget(v, "tileChanged") and rawget(v, "drop") then
-                    Net = v
-                    return Net
-                end
-            end
-        end
-    end
     local SharedFolder = ReplicatedStorage:FindFirstChild("Shared")
     if SharedFolder and SharedFolder:FindFirstChild("Net") then
         pcall(function() Net = r(SharedFolder.Net) end)
-        if Net then return Net end
+        if Net and rawget(Net, "drop") then return Net end
+    end
+    if type(filtergc) == "function" and not isAutoRejoinTransitioning() then
+        local okN, v = pcall(filtergc :: any, "table", { Keys = { "treeChanged", "tileChanged", "drop" } }, true)
+        if okN and type(v) == "table" then
+            Net = v
+            return Net
+        end
     end
     return Net
 end
@@ -1514,12 +1633,8 @@ pcall(ensureItemDB)
 pcall(ensureItemIcon)
 pcall(ensureNet)
 
--- PATCH: fungsi-fungsi ini memindai getgc (100 ribu+ fungsi, 500 ribu+ tabel) tiap dipanggil
--- kalau hasil cache tidak valid. Dipanggil di tiap klaim/put, ini penyebab FPS drop.
--- Wrapper: pakai cache selama valid, dan batasi scan ulang saat gagal.
--- Panggil dengan argumen true untuk memaksa scan ulang (dipakai setelah rejoin).
 local function PnB_throttle(fn: any, getCached: any, isValid: any, okTtl: number, missTtl: number): any
-    local last = os.clock()
+    local last = 0
     return function(...)
         local force = select(1, ...) == true
         local cached = getCached()
@@ -1529,7 +1644,7 @@ local function PnB_throttle(fn: any, getCached: any, isValid: any, okTtl: number
             valid = okV and res == true
         end
         local gap = valid and okTtl or missTtl
-        if not force and (os.clock() - last) < gap then
+        if not force and last > 0 and (os.clock() - last) < gap then
             return cached
         end
         last = os.clock()
@@ -1542,57 +1657,58 @@ ensureItemDB = PnB_throttle(
     ensureItemDB,
     function() return ItemDB end,
     function(d) return (d and (rawget(d, 2) ~= nil or d[2] ~= nil)) end,
-    1e9, 15) :: any
+    1e9, 1) :: any
 ensureItemIcon = PnB_throttle(
     ensureItemIcon,
     function() return ItemIcon end,
-    function(d) return (d and type(d.new) == "function") end,
-    1e9, 60) :: any
+    function(d) return (d and type(rawget(d, "new")) == "function" and type(rawget(d, "setImage")) == "function") end,
+    1e9, 1) :: any
 ensureNet = PnB_throttle(
     ensureNet,
     function() return Net end,
     function(d) return (d and rawget(d, "drop") ~= nil) end,
-    1e9, 15) :: any
+    1e9, 5) :: any
 
--- Resolusi Sfx, Net, Roles, AreaLock via plantSeed (Direct & Instant)
-if getgc then
-    local okF, fns = pcall(getgc, false)
-    if okF and type(fns) == "table" then
-        for _, fn in ipairs(fns) do
-            if type(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                local okInfo, info = pcall(debug.getinfo, fn)
-                if okInfo and info and info.name == "plantSeed" and info.nups then
-                    for i = 1, info.nups do
-                        local u = safeGetUpvalue(fn, i)
-                        if type(u) == "table" then
-                            if not Sfx and (rawget(u, "playAt") or rawget(u, "play")) and (rawget(u, "IDS") or rawget(u, "ITEM")) then
-                                Sfx = u
+-- Resolusi Sfx, Net, Roles, AreaLock via App Context, filtergc, & plantSeed (bebas getgc(true))
+do
+    local app0 = resolveAppContext()
+    if app0 and type(app0.Sfx) == "table" then
+        Sfx = app0.Sfx
+    end
+    if type(filtergc) == "function" then
+        if not Net then
+            local okN, foundN = pcall(filtergc :: any, "table", { Keys = { "treeChanged", "tileChanged", "tile" } }, true)
+            if okN and type(foundN) == "table" then Net = foundN end
+        end
+        if not Roles then
+            local okR, foundR = pcall(filtergc :: any, "table", { Keys = { "isModerator", "isDeveloper", "isStaff" } }, true)
+            if okR and type(foundR) == "table" then Roles = foundR end
+        end
+        if not AreaLock then
+            local okA, foundA = pcall(filtergc :: any, "table", { Keys = { "hasAccess", "canBreak" } }, true)
+            if okA and type(foundA) == "table" then AreaLock = foundA end
+        end
+        if not Sfx then
+            local okS, foundS = pcall(filtergc :: any, "table", { Keys = { "play", "playAt" } }, true)
+            if okS and type(foundS) == "table" then Sfx = foundS end
+        end
+    elseif getgc then
+        local okF, fns = safeGetGc(false)
+        if okF and type(fns) == "table" then
+            for _, fn in ipairs(fns) do
+                if type(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okInfo, info = pcall(debug.getinfo, fn)
+                    if okInfo and info and info.name == "plantSeed" and info.nups then
+                        for i = 1, info.nups do
+                            local u = safeGetUpvalue(fn, i)
+                            if type(u) == "table" then
+                                if not Sfx and (rawget(u, "playAt") or rawget(u, "play")) and (rawget(u, "IDS") or rawget(u, "ITEM")) then
+                                    Sfx = u
+                                end
                             end
                         end
+                        break
                     end
-                    break
-                end
-            end
-        end
-    end
-end
-
-if getgc then
-    local ok, gcList = pcall(getgc, true)
-    if ok and type(gcList) == "table" then
-        for _, v in ipairs(gcList) do
-            if type(v) == "table" then
-                if not Net and rawget(v, "treeChanged") and rawget(v, "tileChanged") and rawget(v, "tile") then
-                    Net = v
-                end
-                if not Roles and rawget(v, "isModerator") and rawget(v, "isDeveloper") and rawget(v, "isStaff") then
-                    Roles = v
-                end
-                if not AreaLock and rawget(v, "hasAccess") and rawget(v, "canBreak") then
-                    AreaLock = v
-                end
-                if not Sfx and rawget(v, "play") and rawget(v, "playAt") then
-                    Sfx = v
                 end
             end
         end
@@ -1812,7 +1928,6 @@ end
 -- ⚡ Ekstraksi fungsi engine langsung secara dinamis (Anti-Shift / Self-Healing)
 local updateDropsFn: any
 local dropsTable: any
-local TileSize: number = 64
 local Frame: any
 local gemAnims: any
 local flyToBackpack: any
@@ -1881,48 +1996,84 @@ local function scanHitSetTile()
         end
     end
 
-    local ok, funcs = pcall(function() return (getgc :: any)(false) end)
-    if ok and type(funcs) == "table" and #funcs > 0 then
-        for _, fn in ipairs(funcs) do
-            if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
-                local okI, info = pcall(function() return debug.getinfo(fn) end)
-                local fnName = okI and info and info.name
-                local nups = okI and info and info.nups or 0
-                if fnName == "hit" and not hitFn then
-                    -- Filter ketat: nups >= 20 (sama seperti auto_harvest yang sudah terbukti berhasil)
-                    -- Mencegah menangkap fungsi hit efek visual / partikel yang nups-nya lebih rendah
-                    if nups >= 20 then
-                        hitFn = fn
-                    else
+    if type(filtergc) == "function" then
+        if not hitFn then
+            local okH, fnsH = pcall(filtergc :: any, "function", { Name = "hit" }, false)
+            if okH and type(fnsH) == "table" then
+                for _, fn in ipairs(fnsH) do
+                    if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                        local okI, info = pcall(function() return debug.getinfo(fn) end)
+                        if okI and info and (info.nups or 0) >= 20 then
+                            hitFn = fn
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        if not setTileFn then
+            local okS, fnsS = pcall(filtergc :: any, "function", { Name = "setTile" }, false)
+            if okS and type(fnsS) == "table" then
+                for _, fn in ipairs(fnsS) do
+                    if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
                         local okU, ups = pcall(function() return debug.getupvalues(fn) end)
                         if okU and type(ups) == "table" then
                             for _, up in ipairs(ups) do
-                                if type(up) == "table" and rawget(up, "fg") and rawget(up, "bg") then
-                                    hitFn = fn
-                                    if not World then World = up end
-                                    break
-                                elseif isMainState(up) and (paramCount(fn) == 4 or paramCount(fn) == 3 or paramCount(fn) == -1) then
-                                    hitFn = fn
+                                if isMainState(up) and (paramCount(fn) == 6 or paramCount(fn) == 5 or paramCount(fn) == -1) then
+                                    setTileFn = fn
                                     break
                                 end
                             end
                         end
                     end
-                elseif fnName == "setTile" and not setTileFn then
-                    local okU, ups = pcall(function() return debug.getupvalues(fn) end)
-                    if okU and type(ups) == "table" then
-                        for _, up in ipairs(ups) do
-                            if type(up) == "table" and rawget(up, "fg") and rawget(up, "bg") then
-                                setTileFn = fn
-                                break
-                            elseif isMainState(up) and (paramCount(fn) == 6 or paramCount(fn) == 5 or paramCount(fn) == -1) then
-                                setTileFn = fn
-                                break
+                    if setTileFn then break end
+                end
+            end
+        end
+    end
+
+    if (not hitFn or not setTileFn) and getgc then
+        local ok, funcs = pcall(function() return (getgc :: any)(false) end)
+        if ok and type(funcs) == "table" and #funcs > 0 then
+            for _, fn in ipairs(funcs) do
+                if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okI, info = pcall(function() return debug.getinfo(fn) end)
+                    local fnName = okI and info and info.name
+                    local nups = okI and info and info.nups or 0
+                    if fnName == "hit" and not hitFn then
+                        if nups >= 20 then
+                            hitFn = fn
+                        else
+                            local okU, ups = pcall(function() return debug.getupvalues(fn) end)
+                            if okU and type(ups) == "table" then
+                                for _, up in ipairs(ups) do
+                                    if type(up) == "table" and rawget(up, "fg") and rawget(up, "bg") then
+                                        hitFn = fn
+                                        if not World then World = up end
+                                        break
+                                    elseif isMainState(up) and (paramCount(fn) == 4 or paramCount(fn) == 3 or paramCount(fn) == -1) then
+                                        hitFn = fn
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    elseif fnName == "setTile" and not setTileFn then
+                        local okU, ups = pcall(function() return debug.getupvalues(fn) end)
+                        if okU and type(ups) == "table" then
+                            for _, up in ipairs(ups) do
+                                if type(up) == "table" and rawget(up, "fg") and rawget(up, "bg") then
+                                    setTileFn = fn
+                                    break
+                                elseif isMainState(up) and (paramCount(fn) == 6 or paramCount(fn) == 5 or paramCount(fn) == -1) then
+                                    setTileFn = fn
+                                    break
+                                end
                             end
                         end
                     end
+                    if hitFn and setTileFn then break end
                 end
-                if hitFn and setTileFn then break end
             end
         end
     end
@@ -1957,9 +2108,9 @@ if getgc then
 end
 
 -- Method B: Scan RenderStepped connections (100% kebal nama modul)
-local renderConns = getconns(RunService.RenderStepped)
+local renderConns = if type(getconns) == "function" then (select(2, pcall(getconns, RunService.RenderStepped))) else nil
 local gameStepFn: any
-for _, c in ipairs(renderConns) do
+for _, c in ipairs((type(renderConns) == "table" and renderConns) or {}) do
     local f = c.Function
     if f and typeof(f) == "function" then
         local nups = debug.getinfo(f).nups
@@ -2043,28 +2194,16 @@ end
 local realHitFn: any = hitFn    -- simpan referensi asli engine
 local realSetTileFn: any = setTileFn -- simpan referensi asli engine
 
-local function safeHit(tx: number, ty: number, isFg: boolean?): boolean
+local function safeHit(tx: number, ty: number, _isFg: boolean?): boolean
     elevate()
-    -- Reset debounce placedAt agar engine hitFn tidak menolak pukulan balok yang baru ditaruh (< 0.3s)
-    if World and World.placedAt then
-        pcall(function()
-            if World.placedAt.fg then table.clear(World.placedAt.fg) end
-            if World.placedAt.bg then table.clear(World.placedAt.bg) end
-        end)
-    end
-    if World then
-        World.actAt = 0
-        World.punchReady = 0
-    end
-
     local cleanX = math.clamp(math.floor(tonumber(tx) or 0), 0, 65535)
     local cleanY = math.clamp(math.floor(tonumber(ty) or 0), 0, 65535)
-    local hitFg = (isFg ~= false)
+    waitTileSettledAndReady(if _isFg == false then "bg" else "fg", cleanX, cleanY)
 
     local punched = false
-    -- 1. Panggil native engine hit (memicu sound, animasi tangan, crack visual, dan kirim sendHit)
+    -- 1. Panggil native engine hit dengan arg 3 = false agar animasi tangan, sound & punchEvent natural
     if realHitFn then
-        local okH = pcall(realHitFn, cleanX, cleanY, hitFg)
+        local okH = pcall(realHitFn, cleanX, cleanY, false)
         if okH then punched = true end
     end
     -- 2. Fallback jika engine hitFn belum siap / gagal: kirim Net.act.send langsung
@@ -2081,8 +2220,8 @@ local function safeHit(tx: number, ty: number, isFg: boolean?): boolean
             if okA then punched = true end
         end
     end
-    if not punched then
-        pcall(healByteNet, true)
+    if not punched and not isAutoRejoinTransitioning() then
+        pcall(function() healByteNet(true) end)
     end
     return punched
 end
@@ -2198,15 +2337,14 @@ local state = {
     } :: {[string]: boolean},
     offsetY = 0,
     placeDelay = 0.16,
-    keepAliveTwitch = false, -- true = goyang D/A kecil tiap 2.5 menit (anti-inactivity)
-    punchDelay = 0.18, -- Kecepatan pukul default: responsif & aman (140ms)
-    maxCollectRange = 1.85, -- Radius 1-Blok Presisi (Kiri, Kanan, Atas Kepala, Diagonal 1-Blok, 2-Blok Ditolak)
+    keepAliveTwitch = false, -- true = goyang D/A kecil tiap 2.5 menit (default diam di tempat)
+    punchDelay = 0.23, -- Kecepatan pukul default aman >= 0.22s (PUNCH_EVERY v916)
+    maxCollectRange = 1.95, -- Radius 1-Blok Presisi (Kiri, Kanan, Atas Kepala, Diagonal 1-Blok, 2-Blok Ditolak)
     seedDropPos = (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos and {x = math.floor(genv.AutoBreakCustom.SeedDropPos.x), y = math.floor(genv.AutoBreakCustom.SeedDropPos.y)}) :: {x: number, y: number}?,
     targetSeedId = (genv.AutoBreakCustom and tonumber(genv.AutoBreakCustom.TargetSeedID)) :: number?,
     seedDropThreshold = 195,
     nextDropAttempt = 0,
     lastPlaceAt = 0, -- waktu terakhir menaruh blok (untuk jeda put -> pukul)
-    deferVacuumUntil = 0, -- selama os.clock() < nilai ini, vacuum otomatis DITAHAN (fase taruh+hancurkan)
     standPos = (genv.AutoBreakCustom and genv.AutoBreakCustom.StandPos and {x = math.floor(genv.AutoBreakCustom.StandPos.x), y = math.floor(genv.AutoBreakCustom.StandPos.y)}) :: {x: number, y: number}?,
     stockPos = (genv.AutoBreakCustom and genv.AutoBreakCustom.StockPos and {x = math.floor(genv.AutoBreakCustom.StockPos.x), y = math.floor(genv.AutoBreakCustom.StockPos.y)}) :: {x: number, y: number}?,
     doorPos = nil :: {x: number, y: number}?,
@@ -2241,7 +2379,18 @@ local function resolveWorldNavFunctions()
     if currentWorldFn and (enterWorldFn or warpFn or enterFn) then return end
     if lastNavScan ~= 0 and (os.clock() - lastNavScan) < 15 then return end
     lastNavScan = os.clock()
-    if getgc then
+    if type(filtergc) == "function" then
+        if not currentWorldFn then
+            local okC, fnC = pcall(filtergc :: any, "function", { Name = "currentWorld" }, true)
+            if okC and type(fnC) == "function" then currentWorldFn = fnC end
+        end
+        if not enterWorldFn then
+            local okE, fnE = pcall(filtergc :: any, "function", { Name = "enterWorld" }, true)
+            if okE and type(fnE) == "function" then enterWorldFn = fnE end
+        end
+        if currentWorldFn and enterWorldFn then return end
+    end
+    if type(filtergc) ~= "function" and getgc then
         local ok, fns = pcall(function() return (getgc :: any)(false) end)
         if ok and type(fns) == "table" then
             for _, fn in ipairs(fns) do
@@ -2330,44 +2479,26 @@ local function attemptWarpWorld(targetWorld: string?)
     elevate()
     resolveWorldNavFunctions()
 
-    -- Layer 1: RemoteFunction Resmi Growblox Engine (WorldRemotes.EnterWorld)
-    task.spawn(function()
-        pcall(function()
-            local rep = game:GetService("ReplicatedStorage")
-            local wr = rep:FindFirstChild("WorldRemotes")
-            local ew = wr and wr:FindFirstChild("EnterWorld")
-            if ew and ew:IsA("RemoteFunction") then
-                ew:InvokeServer(targetWorld)
-            elseif ew and ew:IsA("RemoteEvent") then
-                ew:FireServer(targetWorld)
-            end
-        end)
-    end)
-
-    -- Layer 2: Panggilan fungsi engine resmi (World.enter, World.warp, enterWorld, warp, enter)
+    -- Layer 1: Panggilan fungsi engine resmi (App.enterWorld, World.enter, World.warp, enterWorld, warp, enter)
+    local app = resolveAppContext()
     local w = World or findWorldFromAnySource()
-    if w and w.enter then pcall(function() w.enter(targetWorld) end) end
-    if w and w.warp then pcall(function() w.warp(targetWorld) end) end
-    if enterWorldFn then pcall(function() enterWorldFn(targetWorld) end) end
-    if warpFn then pcall(function() warpFn(targetWorld) end) end
-    if enterFn then pcall(function() enterFn(targetWorld) end) end
+    local directEnter = (app and app.enterWorld) or (w and w.enter) or enterWorldFn or enterFn
+    if type(directEnter) == "function" then
+        local okCall, okEnter = pcall(directEnter, targetWorld)
+        if okCall and okEnter == true then return end
+    end
+    if w and type(w.warp) == "function" then pcall(function() w.warp(targetWorld) end) end
+    if type(warpFn) == "function" then pcall(function() warpFn(targetWorld) end) end
 
-    -- Layer 3: Chat warp command (/warp <world>)
+    -- Layer 2: Chat warp command (/warp <world>) saat berada di world
     pcall(function()
         local tcs = game:GetService("TextChatService")
         if tcs and tcs.TextChannels and tcs.TextChannels:FindFirstChild("RBXGeneral") then
             (tcs.TextChannels.RBXGeneral :: any):SendAsync("/warp " .. targetWorld)
         end
     end)
-    pcall(function()
-        local rep = game:GetService("ReplicatedStorage")
-        local say = rep:FindFirstChild("DefaultChatSystemChatEvents") and rep.DefaultChatSystemChatEvents:FindFirstChild("SayMessageRequest")
-        if say then
-            (say :: any):FireServer("/warp " .. targetWorld, "All")
-        end
-    end)
 
-    -- Layer 4: UI otomatis jika di MenuGui
+    -- Layer 3: UI otomatis jika di MenuGui (aman PC & Delta mobile)
     pcall(function()
         local pGui = lp:FindFirstChild("PlayerGui")
         local mGui = pGui and pGui:FindFirstChild("MenuGui")
@@ -2396,15 +2527,20 @@ local function attemptWarpWorld(targetWorld: string?)
                     end
                 end
                 if joinBtn and (joinBtn:IsA("TextButton") or joinBtn:IsA("ImageButton")) then
-                    pcall(function()
-                        if type(firesignal) == "function" then
-                            pcall(firesignal, joinBtn.MouseButton1Click)
-                            pcall(firesignal, joinBtn.Activated)
+                    if type(firesignal) == "function" then
+                        pcall(firesignal, joinBtn.MouseButton1Click)
+                        pcall(firesignal, joinBtn.Activated)
+                    end
+                    if type(getconns) == "function" then
+                        for _, sig in ipairs({joinBtn.MouseButton1Click, joinBtn.Activated}) do
+                            local okC, conns = pcall(getconns, sig)
+                            if okC and type(conns) == "table" then
+                                for _, conn in ipairs(conns) do
+                                    pcall(function() conn:Fire() end)
+                                end
+                            end
                         end
-                        VirtualInputManager:SendMouseButtonEvent(joinBtn.AbsolutePosition.X + 10, joinBtn.AbsolutePosition.Y + 10, 0, true, game, 1)
-                        task.wait(0.05)
-                        VirtualInputManager:SendMouseButtonEvent(joinBtn.AbsolutePosition.X + 10, joinBtn.AbsolutePosition.Y + 10, 0, false, game, 1)
-                    end)
+                    end
                 end
             end
         end
@@ -2412,26 +2548,24 @@ local function attemptWarpWorld(targetWorld: string?)
 end
 
 rehookWorldPointers = function()
+    App = nil
+    World = nil
+    dropsTable = nil
+    backpack = nil
     World = findWorldFromAnySource()
+    resolveAppContext()
     if World and World.dropList then
         pcall(function()
             dropsTable = PnB_getDropList()
         end)
     end
     refreshBackpackReference(true)
-    ensureItemDB()
-    ensureItemIcon()
+    ensureItemDB(true)
+    ensureItemIcon(true)
 end
 
--- 🔁 Bind ulang hitFn/setTileFn + bypass debounce setelah masuk world baru (dipakai Auto Rejoin)
+-- 🔁 Bind ulang hitFn/setTileFn setelah masuk world baru (tanpa menimpa placedAt)
 local function rebindEngineHooks()
-    if World then
-        pcall(function()
-            local dummyFg = setmetatable({}, {__index = function() return 0 end, __newindex = function() end})
-            local dummyBg = setmetatable({}, {__index = function() return 0 end, __newindex = function() end})
-            World.placedAt = {fg = dummyFg, bg = dummyBg}
-        end)
-    end
     local oldHit, oldSet = hitFn, setTileFn
     hitFn = nil
     setTileFn = nil
@@ -2475,9 +2609,61 @@ local function findMatchingSeedId(blockId: number): number?
     return nil
 end
 
+local function waitPlayerSettled(maxWait: number)
+    sendKeySafe(Enum.KeyCode.A, false)
+    sendKeySafe(Enum.KeyCode.D, false)
+    local tEnd = os.clock() + maxWait
+    local last = PnB_getPX() or 0
+    local stableTicks = 0
+    task.wait(0.03)
+    while os.clock() < tEnd do
+        local now = PnB_getPX() or last
+        if math.abs(now - last) < 0.008 then
+            stableTicks += 1
+            if stableTicks >= 2 then return end
+        else
+            stableTicks = 0
+        end
+        last = now
+        task.wait(0.03)
+    end
+end
+
+local function getOptimalStandX(tileX: number, _dirStr: string?): number
+    return tileX + 0.50 -- Dead center (HW = 0.30 -> margin 0.20 aman kiri & kanan)
+end
+
+local function alignToStand(targetTileX: number, dirStr: string?, targetXOverride: number?)
+    elevate()
+    local targetX = targetXOverride or getOptimalStandX(targetTileX, dirStr)
+    local curX = PnB_getPX() or targetX
+    if math.abs(curX - targetX) <= 0.09 then
+        sendKeySafe(Enum.KeyCode.A, false)
+        sendKeySafe(Enum.KeyCode.D, false)
+        return
+    end
+    waitPlayerSettled(0.25)
+    for _ = 1, 6 do
+        local live = PnB_getPX() or targetX
+        local diff = targetX - live
+        if math.abs(diff) <= 0.07 then break end
+        local key = (diff > 0) and Enum.KeyCode.D or Enum.KeyCode.A
+        local other = (diff > 0) and Enum.KeyCode.A or Enum.KeyCode.D
+        sendKeySafe(other, false)
+        sendKeySafe(key, true)
+        local hold = if math.abs(diff) > 0.28 then 0.038 elseif math.abs(diff) > 0.14 then 0.022 else 0.012
+        task.wait(hold)
+        sendKeySafe(key, false)
+        waitPlayerSettled(0.14)
+    end
+    sendKeySafe(Enum.KeyCode.A, false)
+    sendKeySafe(Enum.KeyCode.D, false)
+end
+
 local function walkToTile(targetX: number, targetY: number?, timeoutSec: number?): boolean
     local maxTime = os.clock() + (timeoutSec or 6.0)
     local targetSafeX = targetX + 0.50
+    local arrived = false
     elevate()
     while os.clock() < maxTime and (state.autoPnB or state.isRelocating or state.isRejoining or state.isWalkingToStand) do
         local curX = PnB_getPX() or targetSafeX
@@ -2497,10 +2683,9 @@ local function walkToTile(targetX: number, targetY: number?, timeoutSec: number?
             isArrivedY = (math.abs(curTileY - targetY) <= 1)
         end
 
-        if math.abs(diffX) <= 0.30 and isArrivedY then
-            sendKeySafe(Enum.KeyCode.A, false)
-            sendKeySafe(Enum.KeyCode.D, false)
-            return true
+        if math.abs(diffX) <= 0.28 and isArrivedY then
+            arrived = true
+            break
         end
 
         local moveKey = (diffX > 0) and Enum.KeyCode.D or Enum.KeyCode.A
@@ -2512,97 +2697,41 @@ local function walkToTile(targetX: number, targetY: number?, timeoutSec: number?
     end
     sendKeySafe(Enum.KeyCode.A, false)
     sendKeySafe(Enum.KeyCode.D, false)
+    if arrived then
+        waitPlayerSettled(0.28)
+        alignToStand(targetX, state.direction, targetSafeX)
+    end
     local finalX = PnB_getPX() or targetSafeX
-    return math.abs(targetSafeX - finalX) <= 0.40
+    return math.abs(targetSafeX - finalX) <= 0.35
 end
 
-local function getOptimalStandX(tileX: number, dirStr: string): number
-    if dirStr == "Kanan" then
-        return tileX + 0.35 -- Geser ke sisi kiri tile saat hadap Kanan agar hitbox tidak menabrak tile depan
-    elseif dirStr == "Kiri" then
-        return tileX + 0.65 -- Geser ke sisi kanan tile saat hadap Kiri agar hitbox tidak menabrak tile depan
-    end
-    return tileX + 0.50
-end
-
-local function alignToStand(targetTileX: number, dirStr: string)
-    elevate()
-    local optimalX = getOptimalStandX(targetTileX, dirStr)
-    local curX = PnB_getPX() or optimalX
-    if math.abs(curX - optimalX) > 0.08 then
-        local key = (curX < optimalX) and Enum.KeyCode.D or Enum.KeyCode.A
-        local maxT = os.clock() + 0.30
-        sendKeySafe(key, true)
-        while os.clock() < maxT do
-            local live = PnB_getPX() or optimalX
-            if (key == Enum.KeyCode.D and live >= optimalX) or (key == Enum.KeyCode.A and live <= optimalX) then
-                break
-            end
-            task.wait(0.02)
-        end
-        sendKeySafe(key, false)
-        task.wait(0.03)
-    end
-end
-
--- 🎯 BALIK KE POS BERDIRI PRESISI (dipakai setelah ambil stok / drop seed)
--- walkToTile berhenti saat selisih <= 0.30 dan langsung lepas tombol, jadi momentum bikin karakter
--- meleset. Di sini: jalan kasar, tunggu karakter diam, koreksi halus dengan tap pendek ke X stand
--- optimal, ulangi sampai selisih <= 0.10 (maks 4 putaran).
-local function waitPlayerSettled(maxWait: number)
-    local tEnd = os.clock() + maxWait
-    local last = PnB_getPX() or 0
-    task.wait(0.04)
-    while os.clock() < tEnd do
-        local now = PnB_getPX() or last
-        if math.abs(now - last) < 0.01 then return end
-        last = now
-        task.wait(0.04)
-    end
-end
-
+-- 🎯 BALIK KE POS BERDIRI PRESISI (dipakai setelah ambil stok / drop seed / 2-Far)
 local function returnToStand(tileX: number, tileY: number, dirStr: string): boolean
     elevate()
     local optimalX = getOptimalStandX(tileX, dirStr)
     do
-        -- Sudah pas: JANGAN gerak sama sekali
+        -- Sudah pas & diam: JANGAN gerak sama sekali
         local x0 = PnB_getPX() or optimalX
         local y0 = PnB_getPY() or (tileY + 0.5)
-        if math.abs(x0 - optimalX) <= 0.10 and math.abs(math.floor(y0) - tileY) <= 1 then
+        if math.abs(x0 - optimalX) <= 0.09 and math.abs(math.floor(y0) - tileY) <= 1 then
             return true
         end
     end
-    for _ = 1, 4 do
+    for _ = 1, 3 do
         local curX = PnB_getPX() or optimalX
         local curY = PnB_getPY() or (tileY + 0.5)
         local offY = math.abs(math.floor(curY) - tileY) > 1
 
-        -- 1. Jauh / beda tinggi: jalan kasar dulu
-        if math.abs(curX - optimalX) > 0.50 or offY then
+        -- 1. Jauh / beda tinggi: jalan kasar dulu (sudah otomatis settle + center)
+        if math.abs(curX - optimalX) > 0.45 or offY then
             walkToTile(tileX, tileY, 6.0)
-        end
-        sendKeySafe(Enum.KeyCode.A, false)
-        sendKeySafe(Enum.KeyCode.D, false)
-        waitPlayerSettled(0.40)
-
-        -- 2. Koreksi halus: tap pendek, tunggu diam, cek ulang
-        local fineEnd = os.clock() + 1.2
-        while os.clock() < fineEnd and (state.autoPnB or state.isRelocating) do
-            local live = PnB_getPX() or optimalX
-            local diff = optimalX - live
-            if math.abs(diff) <= 0.08 then break end
-            local key = (diff > 0) and Enum.KeyCode.D or Enum.KeyCode.A
-            local other = (diff > 0) and Enum.KeyCode.A or Enum.KeyCode.D
-            sendKeySafe(other, false)
-            sendKeySafe(key, true)
-            task.wait(math.abs(diff) > 0.30 and 0.04 or 0.015)
-            sendKeySafe(key, false)
-            waitPlayerSettled(0.20)
+        else
+            alignToStand(tileX, dirStr, optimalX)
         end
 
         local fx = PnB_getPX() or optimalX
         local fy = PnB_getPY() or (tileY + 0.5)
-        if math.abs(fx - optimalX) <= 0.12 and math.abs(math.floor(fy) - tileY) <= 1 then
+        if math.abs(fx - optimalX) <= 0.11 and math.abs(math.floor(fy) - tileY) <= 1 then
             return true
         end
     end
@@ -2620,7 +2749,7 @@ local function farDropPending(far2X: number, targetY: number): boolean
     local cx, cy = far2X + 0.5, targetY + 0.5
     for i = 1, #list do
         local d = list[i]
-        if d and not d.taken and not d.taking and (d.n or 0) > 0 and d.x and d.y
+        if d and not d.taken and not d.taking and not d.pending and not d.display and (d.n or 0) > 0 and d.x and d.y
             and math.abs(d.x - cx) <= 1.0 and math.abs(d.y - cy) <= 2.5 then
             return true
         end
@@ -2699,6 +2828,78 @@ local stockYInput: any = nil
 local updateSeedUI: any = nil
 local updatePosUI: any = nil
 
+-- Cache index database farmable agar pencarian picker instan (<0.5ms per ketikan)
+type IndexedBlock = { id: number, name: string, rawLower: string, cleanLower: string, isBg: boolean }
+local farmableDbIndex: { IndexedBlock } = {}
+local dbIndexBuilt: boolean = false
+local dbIndexBuilding: boolean = false
+
+local function ensureFarmableDbIndex(forceResync: boolean?)
+    if forceResync then
+        dbIndexBuilt = false
+        table.clear(farmableDbIndex)
+    end
+    if dbIndexBuilt or dbIndexBuilding then return end
+    if not ItemDB or not rawget(ItemDB, 2) then
+        ensureItemDB(true)
+    end
+    local items = ItemDB
+    if type(items) ~= "table" then return end
+
+    dbIndexBuilding = true
+    task.spawn(function()
+        local list: { IndexedBlock } = {}
+        local scanned = 0
+        for id, it in pairs(items) do
+            if not pnbScriptAlive then
+                dbIndexBuilding = false
+                return
+            end
+            if type(id) == "number" and type(it) == "table" and it.name and isPlaceableFarmableItem(id) then
+                local rawName = it.name
+                local cleanName = removeColorAndSymbols(rawName)
+                table.insert(list, {
+                    id = id,
+                    name = rawName,
+                    rawLower = string.lower(rawName):gsub("%s+", ""),
+                    cleanLower = string.lower(cleanName):gsub("%s+", ""),
+                    isBg = it.background == true,
+                })
+            end
+            scanned += 1
+            if scanned % 2500 == 0 then
+                task.wait()
+            end
+        end
+        table.sort(list, function(a, b)
+            return a.id < b.id
+        end)
+        farmableDbIndex = list
+        dbIndexBuilt = true
+        dbIndexBuilding = false
+        if pickerModal and pickerModal.Visible and populateBlockPicker then
+            populateBlockPicker(searchBox and searchBox.Text or "", true)
+        end
+    end)
+end
+
+-- Warm-up cache ItemDB, ItemIcon, & index database di latar belakang tanpa blocking UI
+task.spawn(function()
+    for _ = 1, 10 do
+        if not pnbScriptAlive then break end
+        if not ItemDB or not rawget(ItemDB, 2) then pcall(function() ensureItemDB(true) end) end
+        if not ItemIcon or type(rawget(ItemIcon, "setImage")) ~= "function" then pcall(function() ensureItemIcon(true) end) end
+        if ItemDB and rawget(ItemDB, 2) and not dbIndexBuilt then
+            ensureFarmableDbIndex(false)
+        end
+        if ItemDB and rawget(ItemDB, 2) and ItemIcon and type(rawget(ItemIcon, "setImage")) == "function" then
+            if updatePickButton then pcall(updatePickButton) end
+            break
+        end
+        task.wait(0.35)
+    end
+end)
+
 -- =========================================================================
 -- 🔗 Set Berdiri otomatis mengisi Pos Stok & Pos Drop Seed (Y sama).
 -- Stok di KANAN: stok x+2, seed x-2. Stok di KIRI: stok x-2, seed x+2.
@@ -2753,7 +2954,8 @@ local function applyBlockTilePolicy()
     local meta = ItemDB and ItemDB[state.selectedBlockId]
     local isBg = type(meta) == "table" and meta.background == true
     if isBg then t["0,0"] = true else t["0,0"] = nil end
-    if state.matrixRefresh then pcall(state.matrixRefresh) end
+    local mr = (state :: any).matrixRefresh
+    if mr then pcall(mr) end
 end
 
 local function setActiveBlock(id: number?, name: string?)
@@ -2809,37 +3011,121 @@ local function switchToNextSelectedBlock(): boolean
 end
 
 -- =========================================================================
--- ⚡ ULTRA CLEAN DROP COLLECTION (100% Native - ZERO Teleport & ZERO Glitch)
+-- ⚡ ULTRA CLEAN DROP COLLECTION (100% Native - Parallel Fast Engine)
 -- =========================================================================
+local MAX_INFLIGHT_TAKES = 6
+local STALE_TAKING_TIMEOUT = 6.5
+local REFUSED_COOLDOWN = 1.05
+
+local function healDropState(d: any, now: number, resetFailedIfReady: boolean?)
+    if type(d) ~= "table" then return end
+    if d.taking and (now - (d.takingAt or 0)) > STALE_TAKING_TIMEOUT then
+        d.taking = false
+        d.takingAt = nil
+        d.flown = nil
+        if d.frame then
+            pcall(function() d.frame.Visible = not d.culled end)
+        end
+    elseif d.flown and not d.taking and d.frame then
+        d.flown = nil
+        pcall(function() d.frame.Visible = not d.culled end)
+    end
+    if resetFailedIfReady and d.failedUntil and now >= d.failedUntil then
+        local refusedAge = d.refused and (now - d.refused) or math.huge
+        if refusedAge >= REFUSED_COOLDOWN then
+            d.failedUntil = nil
+        end
+    end
+end
+
+local function healWorldDrops(dropList: any?, resetFailedIfReady: boolean?)
+    pcall(function()
+        local list = dropList or PnB_getDropList() or dropsTable
+        if type(list) ~= "table" then return end
+        local now = os.clock()
+        for _, d in ipairs(list) do
+            healDropState(d, now, resetFailedIfReady)
+        end
+    end)
+end
+
+local function isDropTileSolid(app: any, dx: number, dy: number): boolean
+    if not app then return false end
+    local solidFn = (type(app.solidAt) == "function" and app.solidAt)
+        or (app.world and type(app.world.solidAt) == "function" and app.world.solidAt)
+    if not solidFn then return false end
+    local ok, isSolid = pcall(solidFn, math.floor(dx), math.floor(dy))
+    return ok and isSolid == true
+end
+
+local function canAcceptDrop(bp: any, dropId: number): (boolean, number)
+    if dropId == 112 then
+        return true, math.huge
+    end
+    if bp then
+        local room: number
+        if type(bp.room) == "function" then
+            local okR, rVal = pcall(function() return bp:room(dropId) end)
+            room = (okR and type(rVal) == "number") and rVal or (200 - PnB_getItemCount(dropId))
+        else
+            room = 200 - PnB_getItemCount(dropId)
+        end
+        return room > 0, math.max(0, room)
+    end
+    return true, math.huge
+end
+
+local function isSeedDropTileMatch(sPos: any, sId: number?, d: any): boolean
+    if not sPos or not sId or not d or d.id ~= sId then
+        return false
+    end
+    if type(d.x) ~= "number" or type(d.y) ~= "number" then
+        return false
+    end
+    if math.floor(d.x) == sPos.x and math.floor(d.y) == sPos.y then
+        return true
+    end
+    local sx = d.x - (sPos.x + 0.50)
+    local sy = d.y - (sPos.y + 0.50)
+    return (sx * sx + sy * sy) <= 0.42
+end
+
 local function collectDropSync(u13: any): boolean
-    if not u13 or u13.taking or type(u13.uid) ~= "number" or (u13.n or 0) <= 0 then return false end
+    if not u13 or type(u13.uid) ~= "number" or (u13.n or 0) <= 0 or u13.taken or u13.pending or u13.display then return false end
     local now = os.clock()
+    healDropState(u13, now, true)
+    if u13.taking then return false end
     if u13.failedUntil and now < u13.failedUntil then return false end
-    -- 🛡️ Cooldown readyAt (1.0s delay setelah balok pecah, cegah server menolak take packet)
+    if u13.refused and (now - u13.refused) < REFUSED_COOLDOWN then return false end
+    -- 🛡️ Cooldown readyAt (delay setelah player drop, cegah server menolak take packet)
     if u13.readyAt and now < u13.readyAt then return false end
 
+    local app = resolveAppContext()
+    if isDropTileSolid(app, u13.x or 0, u13.y or 0) then
+        return false
+    end
+
     elevate()
-    u13.pending = nil
     u13.armed = true
 
     local bp = refreshBackpackReference()
+    local allowed, roomLimit = canAcceptDrop(bp, u13.id)
     local n = u13.n or 1
-    if u13.id ~= 112 and bp then
-        local currentCount = PnB_getItemCount(u13.id)
-        local room = (bp.room and bp:room(u13.id)) or (200 - currentCount)
-        n = math.min(u13.n, room)
+    if u13.id ~= 112 then
+        n = math.min(u13.n or 1, roomLimit)
     end
 
-    if n <= 0 then
+    if not allowed or n <= 0 then
         u13.failedUntil = now + 1.0
-        local app = resolveAppContext()
         if app and app.invUI and app.invUI.bubble then
             pcall(app.invUI.bubble, "(backpack full)")
         end
         return false
     end
 
+    local preN = tonumber(u13.n) or n
     u13.taking = true
+    u13.takingAt = now
 
     -- 💎 Non-blocking spawn: takeDrop me-yield coroutine menunggu respon server ("took")
     task.spawn(function()
@@ -2847,12 +3133,16 @@ local function collectDropSync(u13: any): boolean
         local cleanN = math.clamp(math.floor(tonumber(n) or 1), 1, 65535)
         local success, err = pcall(World.takeDrop, cleanUid, cleanN)
         u13.taking = false
+        u13.takingAt = nil
         if not success then
             pcall(healByteNet, true)
         end
 
         if success and type(err) == "number" and err > 0 then
-            local app = resolveAppContext()
+            u13.failCount = 0
+            u13.failedUntil = nil
+            u13.refused = nil
+            local curApp = resolveAppContext()
 
             -- 🌟 Sfx & Animasi terbang ke tas (resmi game engine)
             pcall(function()
@@ -2863,39 +3153,58 @@ local function collectDropSync(u13: any): boolean
                         Sfx.play("object_collect")
                     end
                 end
-                if app and type(app.flyToBackpack) == "function" and not u13.flown then
+                if curApp and type(curApp.flyToBackpack) == "function" and not u13.flown then
                     u13.flown = true
-                    local px = app.PX or 64
-                    local vl = app.viewLeft or 0
-                    local vt = app.viewTop or 0
-                    app.flyToBackpack(u13.id, Vector2.new((u13.x - vl) * px, (u13.y - vt) * px))
+                    local px = curApp.PX or 64
+                    local vl = curApp.viewLeft or 0
+                    local vt = curApp.viewTop or 0
+                    curApp.flyToBackpack(u13.id, Vector2.new((u13.x - vl) * px, (u13.y - vt) * px))
                 end
             end)
 
-            -- 🎒 Update tas lokal & console log resmi
+            -- 🎒 Update tas lokal + sync Net bila inventori penuh/desync & console log resmi
             pcall(function()
                 if u13.id ~= 112 then
-                    local added = false
-                    if app and app.inv and type(app.inv.add) == "function" then
-                        local okA, res = pcall(function() return app.inv:add(u13.id, err) end)
-                        if okA then added = true end
+                    local addedAmount = 0
+                    if curApp and curApp.inv and type(curApp.inv.add) == "function" then
+                        local okA, resA = pcall(function() return curApp.inv:add(u13.id, err) end)
+                        if okA and type(resA) == "number" then
+                            addedAmount = resA
+                        elseif okA then
+                            addedAmount = err
+                        end
+                    elseif bp and type(bp.add) == "function" then
+                        local okB, resB = pcall(function() return bp:add(u13.id, err) end)
+                        if okB and type(resB) == "number" then
+                            addedAmount = resB
+                        elseif okB then
+                            addedAmount = err
+                        end
                     end
-                    if not added and bp and type(bp.add) == "function" then
-                        pcall(function() bp:add(u13.id, err) end)
+                    if addedAmount < err then
+                        task.spawn(function()
+                            local netMod = ensureNet()
+                            if netMod and type(netMod.call) == "function" then
+                                local okS, invRes = pcall(netMod.call, "GetInventory")
+                                if okS and type(invRes) == "table" and type(invRes.slots) == "table" and curApp and type(curApp.syncInventory) == "function" then
+                                    pcall(curApp.syncInventory, invRes.slots, invRes.capacity)
+                                end
+                            end
+                        end)
                     end
-                    if app and app.inv and app.inv.changed then
-                        pcall(function() app.inv.changed:Fire() end)
+                    if curApp and curApp.inv and curApp.inv.changed then
+                        pcall(function() curApp.inv.changed:Fire() end)
                     end
-                    if app and app.invUI and type(app.invUI.refresh) == "function" then
-                        pcall(app.invUI.refresh)
+                    if curApp and curApp.invUI and type(curApp.invUI.refresh) == "function" then
+                        pcall(curApp.invUI.refresh)
                     end
                     local v1 = ItemDB and ItemDB[u13.id]
-                    if v1 and app and app.invUI and app.invUI.console then
-                        pcall(app.invUI.console, string.format("`5[``Collect`5]`` You collected `w%d %s``!", err, v1.name))
+                    if v1 and curApp and curApp.invUI and curApp.invUI.console then
+                        pcall(curApp.invUI.console, string.format("`5[``Collect`5]`` You collected `w%d %s``!", err, v1.name))
                     end
                 else
-                    if app and app.invUI and app.invUI.addGems then
-                        pcall(app.invUI.addGems, err)
+                    if curApp and curApp.invUI and curApp.invUI.addGems then
+                        pcall(curApp.invUI.addGems, err)
                     end
                 end
             end)
@@ -2904,64 +3213,54 @@ local function collectDropSync(u13: any): boolean
                 pcall(updatePickButton)
             end
 
-            -- 🧹 Bersihkan drop dari dunia game (menghilangkan bug visual klaim berulang-ulang)
+            -- 🧹 Sinkronkan drop aman: cegah double-subtract / menghapus visual drop yang masih ada di server
             pcall(function()
-                local remainingN = (u13.n or err) - err
-                if app and type(app.setDropCount) == "function" then
-                    pcall(app.setDropCount, u13, remainingN)
-                elseif setDropCount then
-                    pcall(setDropCount, u13, remainingN)
-                end
+                local dList = PnB_getDropList()
+                local stillListed = dList and table.find(dList, u13) ~= nil
+                local currentN = tonumber(u13.n) or 0
+                local expectedAfter = math.max(0, preN - err)
 
-                if remainingN <= 0 then
-                    local dList = PnB_getDropList()
-                    if dList then
-                        local idx = table.find(dList, u13)
-                        if idx then table.remove(dList, idx) end
+                if stillListed and currentN > expectedAfter and not u13.taken then
+                    local remainingN = math.max(0, currentN - err)
+                    if curApp and type(curApp.setDropCount) == "function" then
+                        pcall(curApp.setDropCount, u13, remainingN)
+                    elseif setDropCount then
+                        pcall(setDropCount, u13, remainingN)
+                    else
+                        u13.n = remainingN
+                        if remainingN <= 0 and dList then
+                            local idx = table.find(dList, u13)
+                            if idx then table.remove(dList, idx) end
+                            if u13.frame then
+                                pcall(function() u13.frame:Destroy() end)
+                                u13.frame = nil
+                            end
+                        end
                     end
-                    if dropsTable then
-                        local idx2 = table.find(dropsTable, u13)
-                        if idx2 then table.remove(dropsTable, idx2) end
+                    if remainingN <= 0 then
+                        u13.taken = true
+                    else
+                        u13.flown = nil
+                        if u13.frame then
+                            pcall(function() u13.frame.Visible = not u13.culled end)
+                        end
                     end
-                    u13.n = 0
-                    u13.taken = true
-                    if u13.frame then
-                        pcall(function() u13.frame:Destroy() end)
-                        u13.frame = nil
-                    end
-                else
-                    u13.n = remainingN
+                elseif stillListed and currentN > 0 then
                     u13.flown = nil
-                    if u13.frame then u13.frame.Visible = not u13.culled end
+                    if u13.frame then
+                        pcall(function() u13.frame.Visible = not u13.culled end)
+                    end
                 end
             end)
         else
-            -- Refused oleh server: beri cooldown jeda agar tidak spamming
+            -- Refused / gagal oleh server: cooldown standar 1.05s tanpa merusak frame asli
+            local failNow = os.clock()
             u13.failCount = (u13.failCount or 0) + 1
-            if u13.failCount >= 3 then
-                -- Drop ditolak server 3x: JANGAN dihapus dari layar (drop masih ada di server, nanti muncul lagi
-                -- saat rejoin). Cukup dilewati 10 detik lalu dicoba lagi.
-                local nowRef = os.clock()
-                if nowRef - (u13.lastRefuseLog or 0) > 10 then
-                    u13.lastRefuseLog = nowRef
-                    print(string.format("[PnB] drop id=%s uid=%s x=%.1f y=%.1f jml=%s ditolak server 3x, dilewati 10 detik (tidak dihapus).",
-                        tostring(u13.id), tostring(u13.uid), tonumber(u13.x) or 0, tonumber(u13.y) or 0, tostring(u13.n)))
-                end
-                u13.failCount = 0
-                u13.refused = nowRef
-                u13.failedUntil = nowRef + 10
-                u13.skipUntil = nowRef + 10
-                u13.flown = nil
-                if u13.frame then
-                    u13.frame.Visible = not u13.culled
-                end
-            else
-                u13.refused = os.clock()
-                u13.failedUntil = os.clock() + 0.15
-                u13.flown = nil
-                if u13.frame then
-                    u13.frame.Visible = not u13.culled
-                end
+            u13.refused = failNow
+            u13.failedUntil = failNow + REFUSED_COOLDOWN
+            u13.flown = nil
+            if u13.frame then
+                pcall(function() u13.frame.Visible = not u13.culled end)
             end
         end
     end)
@@ -2969,12 +3268,8 @@ local function collectDropSync(u13: any): boolean
     return true
 end
 
-local isScanningDrops = false
-local lastScanTime = 0
 local function vacuumNearbyDrops()
     if not state.autoClaim then return end
-    -- ⏸️ Fase taruh+hancurkan batch: JANGAN ambil drop dulu (cegah ghost item). Diambil di collectDropsAfterBreak.
-    if os.clock() < (state.deferVacuumUntil or 0) then return end
     local now = os.clock()
     -- Perlindungan terhadap thread deadlock: reset jika scan berjalan > 0.30s
     if isScanningDrops and (now - lastScanTime) < 0.30 then return end
@@ -2992,41 +3287,39 @@ local function vacuumNearbyDrops()
         local totalDrops = #list
         if totalDrops == 0 then return end
 
-        local maxRange = state.maxCollectRange or 2.20
+        local app = resolveAppContext()
+        local bp = refreshBackpackReference()
+        local maxRange = state.maxCollectRange or 1.95
         local maxRangeSq = maxRange * maxRange
         local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
-        local sId = state.targetSeedId 
+        local sId = state.targetSeedId
             or (genv.AutoBreakCustom and tonumber(genv.AutoBreakCustom.TargetSeedID))
             or findMatchingSeedId(state.selectedBlockId)
 
+        local inFlight = 0
         local targets = {}
         for i = 1, totalDrops do
             local d = list[i]
-            if d and not d.taking and not d.taken and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y then
-                if not d.readyAt or now >= d.readyAt then
-                    local isFailed = d.failedUntil and now < d.failedUntil
-                    if not isFailed then
+            if d then
+                healDropState(d, now, true)
+                if d.taking then
+                    inFlight = inFlight + 1
+                elseif not d.taken and not d.pending and not d.display and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y then
+                    local readyOk = not d.readyAt or now >= d.readyAt
+                    local failedOk = not (d.failedUntil and now < d.failedUntil)
+                    local refusedOk = not (d.refused and (now - d.refused) < REFUSED_COOLDOWN)
+                    if readyOk and failedOk and refusedOk and not isDropTileSolid(app, d.x, d.y) then
                         local dx = d.x - curX
-                        if dx <= 2.8 and dx >= -2.8 then
+                        local aabbBound = maxRange + 0.5
+                        if dx <= aabbBound and dx >= -aabbBound then
                             local dy = d.y - curY
-                            if dy <= 2.8 and dy >= -3.5 then
-                                -- 🛡️ EXCLUDE SEED DROP PILE: HANYA abaikan jika item ini memang seed target
-                                local isSeedDropPile = false
-                                if sPos and sId and d.id == sId then
-                                    local sx = d.x - (sPos.x + 0.50)
-                                    local sy = d.y - (sPos.y + 0.50)
-                                    if (sx * sx + sy * sy) <= 0.36 then -- FIX: radius 1.5 -> 0.6 tile, seed di tile sebelah Pos Drop tidak lagi diabaikan
-                                        isSeedDropPile = true
-                                    end
-                                end
-
-                                if not isSeedDropPile then
+                            if dy <= aabbBound and dy >= -(maxRange + 2.2) then
+                                if not isSeedDropTileMatch(sPos, sId, d) and canAcceptDrop(bp, d.id) then
                                     local clampedY = math.clamp(d.y, curY - 2.0, curY)
                                     local cdy = d.y - clampedY
                                     local distSq = dx * dx + cdy * cdy
                                     if distSq <= maxRangeSq then
                                         table.insert(targets, {drop = d, distSq = distSq})
-                                        if #targets >= 12 then break end
                                     end
                                 end
                             end
@@ -3036,136 +3329,22 @@ local function vacuumNearbyDrops()
             end
         end
 
-        if #targets > 0 then
+        local slotsAvailable = MAX_INFLIGHT_TAKES - inFlight
+        if #targets > 0 and slotsAvailable > 0 then
             if #targets > 1 then
                 table.sort(targets, function(a, b) return a.distSq < b.distSq end)
             end
+            local dispatched = 0
             for _, entry in ipairs(targets) do
-                if not state.autoClaim then break end
-                collectDropSync(entry.drop)
+                if not state.autoClaim or dispatched >= slotsAvailable then break end
+                if collectDropSync(entry.drop) then
+                    dispatched = dispatched + 1
+                end
             end
         end
     end)
 
     isScanningDrops = false
-end
-
--- Drop yang layak diambil dari posisi pemain sekarang (aturan sama dengan vacuumNearbyDrops)
-local function getCollectableDrops(curX: number, curY: number): {any}
-    local out = {}
-    local list = PnB_getDropList()
-    if not list then return out end
-    local maxRange = state.maxCollectRange or 2.20
-    local maxRangeSq = maxRange * maxRange
-    local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
-    local sId = state.targetSeedId
-        or (genv.AutoBreakCustom and tonumber(genv.AutoBreakCustom.TargetSeedID))
-        or findMatchingSeedId(state.selectedBlockId)
-    for i = 1, #list do
-        local d = list[i]
-        if d and not d.taken and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y
-            and not (d.skipUntil and os.clock() < d.skipUntil) then
-            local dx = d.x - curX
-            local dy = d.y - curY
-            if dx <= 2.8 and dx >= -2.8 and dy <= 2.8 and dy >= -3.5 then
-                local isSeedPile = false
-                if sPos and sId and d.id == sId then
-                    local sx = d.x - (sPos.x + 0.50)
-                    local sy = d.y - (sPos.y + 0.50)
-                    if (sx * sx + sy * sy) <= 0.36 then isSeedPile = true end
-                end
-                if not isSeedPile then
-                    local cdy = d.y - math.clamp(d.y, curY - 2.0, curY)
-                    if dx * dx + cdy * cdy <= maxRangeSq then
-                        table.insert(out, d)
-                    end
-                end
-            end
-        end
-    end
-    return out
-end
-
--- 📦 AMBIL DROP SETELAH SEMUA BLOK HANCUR (anti ghost-item)
--- Dipanggil SETELAH seluruh blok batch (1 / 2 / 3 / 6 / custom) selesai dihancurkan.
--- Drop diambil SATU PER SATU, dikelompokkan per tile (urutan = urutan tile), tiap take ditunggu
--- sampai selesai. Diulang sampai tidak ada drop yang masih mengambang, baru loop berikutnya jalan.
-local function collectDropsAfterBreak(tiles: {{x: number, y: number}}?)
-    if not state.autoClaim then
-        state.deferVacuumUntil = 0
-        return
-    end
-    state.deferVacuumUntil = os.clock() + 12 -- tahan vacuum otomatis selama batch collect
-    task.wait(0.03) -- beri waktu drop muncul / mendarat
-
-    local deadline = os.clock() + 6.0
-    local lastCount = math.huge
-    local stall = 0
-    local round = 0
-
-    while state.autoPnB and state.autoClaim and os.clock() < deadline do
-        local curX = PnB_getPX() or 0
-        local curY = PnB_getPY() or 0
-        local eligible = getCollectableDrops(curX, curY)
-        if #eligible == 0 then break end
-        round += 1
-
-        -- urutkan per tile: drop yang paling dekat kolom tile 1, lalu tile 2, dst.; sisanya di akhir
-        local ordered, used = {}, {}
-        for _, t in ipairs(tiles or {}) do
-            local cx, cy = t.x + 0.5, t.y + 0.5
-            local bucket = {}
-            for _, d in ipairs(eligible) do
-                if not used[d] and math.abs(d.x - cx) <= 1.0 then
-                    used[d] = true
-                    table.insert(bucket, d)
-                end
-            end
-            table.sort(bucket, function(a, b)
-                return (a.x - cx)^2 + (a.y - cy)^2 < (b.x - cx)^2 + (b.y - cy)^2
-            end)
-            for _, d in ipairs(bucket) do table.insert(ordered, d) end
-        end
-        for _, d in ipairs(eligible) do
-            if not used[d] then table.insert(ordered, d) end
-        end
-
-        if updateStatusLabel then
-            updateStatusLabel(string.format("📦 Ambil %d drop satu per satu (putaran %d)...", #ordered, round))
-        end
-
-        for _, d in ipairs(ordered) do
-            if not (state.autoPnB and state.autoClaim) then break end
-            if not d.taken and (d.n or 0) > 0 then
-                -- tunggu drop siap diambil (cooldown readyAt), maks 1.2 detik
-                local readyWait = os.clock() + 1.2
-                while d.readyAt and os.clock() < d.readyAt and os.clock() < readyWait do
-                    task.wait(0.01)
-                end
-                d.failedUntil = nil
-                if collectDropSync(d) then
-                    -- tunggu respon server untuk drop ini sebelum lanjut ke drop berikutnya
-                    local t0 = os.clock()
-                    while d.taking and os.clock() - t0 < 1.0 do task.wait(0.01) end
-                    task.wait(0.01)
-                end
-            end
-        end
-
-        -- verifikasi: kalau jumlah drop tersisa tidak berkurang 3 putaran berturut-turut, berhenti menunggu
-        local remaining = #getCollectableDrops(PnB_getPX() or curX, PnB_getPY() or curY)
-        if remaining >= lastCount then stall += 1 else stall = 0 end
-        lastCount = remaining
-        if remaining == 0 then break end
-        if stall >= 3 then
-            print(string.format("[PnB] %d drop masih mengambang & tidak bisa diambil, lanjut loop.", remaining))
-            break
-        end
-        task.wait(0.02)
-    end
-
-    state.deferVacuumUntil = 0 -- lepas tahanan: vacuum otomatis jalan lagi
-    vacuumNearbyDrops()        -- sapu terakhir (gems / sisa)
 end
 
 local function startClaimWorker()
@@ -3174,16 +3353,94 @@ local function startClaimWorker()
         task.cancel(state.claimThread)
         state.claimThread = nil
     end
+    healWorldDrops(nil, true)
 
     state.claimThread = task.spawn(function()
         elevate()
-        print("[PnB AutoClaim] Background Claim Worker berjalan (Optimized 0.15s).")
-        while state.autoClaim do
-            vacuumNearbyDrops()
-            task.wait(0.15)
+        print("[PnB AutoClaim] Background Claim Worker berjalan (Fast Parallel 0.15s).")
+        while pnbScriptAlive and state.autoClaim do
+            if World and rawget(World, "fg") and not isAutoRejoinTransitioning() and not isMenuOverlayVisible() then
+                vacuumNearbyDrops()
+                task.wait(0.15)
+            else
+                task.wait(0.45)
+            end
         end
         print("[PnB AutoClaim] Background Claim Worker berhenti.")
     end)
+end
+
+-- 🛡️ Tunggu paralel sejenak KHUSUS jika ada drop yang masih berada di dalam tile solid/hard
+-- agar block keras berikutnya tidak menimpa drop sebelum server selesai memproses takeDrop.
+local function waitBrokenTilesDropsCleared(tiles: {{x: number, y: number}}, blockId: number?)
+    if not state.autoClaim then return end
+    healWorldDrops(nil, true)
+    vacuumNearbyDrops()
+
+    local it = blockId and ItemDB and ItemDB[blockId]
+    local isSolidBlock = type(it) == "table" and it.background ~= true and it.solid == true
+    if not isSolidBlock then
+        return
+    end
+
+    local bp = refreshBackpackReference()
+    local maxRange = state.maxCollectRange or 1.95
+    local maxRangeSq = maxRange * maxRange
+    local curX = PnB_getPX() or (state.standPos and (state.standPos.x + 0.50)) or 0
+    local curY = PnB_getPY() or (state.standPos and (state.standPos.y + 0.50)) or 0
+    local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
+    local sId = state.targetSeedId
+        or (genv.AutoBreakCustom and tonumber(genv.AutoBreakCustom.TargetSeedID))
+        or findMatchingSeedId(state.selectedBlockId)
+
+    local function countPendingTileDrops(): (number, boolean)
+        local list = PnB_getDropList()
+        if not list then return 0, false end
+        local now = os.clock()
+        local pendingCount = 0
+        local anyInFlight = false
+        for i = 1, #list do
+            local d = list[i]
+            if d and not d.taken and not d.pending and not d.display and type(d.uid) == "number" and (d.n or 0) > 0 and d.x and d.y then
+                healDropState(d, now, true)
+                local skip = (d.skipUntil and now < d.skipUntil) or ((d.failCount or 0) >= 2)
+                if not skip and not isSeedDropTileMatch(sPos, sId, d) and canAcceptDrop(bp, d.id) then
+                    local rdx = d.x - curX
+                    local cdy = d.y - math.clamp(d.y, curY - 2.0, curY)
+                    if (rdx * rdx + cdy * cdy) <= maxRangeSq then
+                        for _, t in ipairs(tiles) do
+                            if math.abs(d.x - (t.x + 0.5)) <= 0.72 and math.abs(d.y - (t.y + 0.5)) <= 0.72 then
+                                pendingCount += 1
+                                if d.taking then anyInFlight = true end
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return pendingCount, anyInFlight
+    end
+
+    local countNow = countPendingTileDrops()
+    if countNow == 0 then return end
+
+    local deadline = os.clock() + 1.35
+    local idleSince: number? = nil
+    while state.autoPnB and state.autoClaim and os.clock() < deadline do
+        vacuumNearbyDrops()
+        local rem, inFlight = countPendingTileDrops()
+        if rem == 0 then return end
+        if inFlight then
+            idleSince = nil
+        else
+            idleSince = idleSince or os.clock()
+            if (os.clock() - (idleSince :: number)) >= 0.40 then
+                return
+            end
+        end
+        task.wait(0.02)
+    end
 end
 
 local function checkCaptchaClaim(rawText: string)
@@ -3200,16 +3457,6 @@ local function checkCaptchaClaim(rawText: string)
     end
 end
 
-if WorldRemotes and WorldRemotes:FindFirstChild("WorldNotice") then
-    local noticeConn = WorldRemotes.WorldNotice.OnClientEvent:Connect(function(msg)
-        elevate()
-        if type(msg) == "string" then
-            checkCaptchaClaim(msg)
-        end
-    end)
-    table.insert(state.connections, noticeConn)
-end
-
 if (TextChatService :: any):FindFirstChild("MessageReceived") then
     local chatConn = (TextChatService :: any).MessageReceived:Connect(function(textChatMessage: any)
         elevate()
@@ -3218,42 +3465,6 @@ if (TextChatService :: any):FindFirstChild("MessageReceived") then
         end
     end)
     table.insert(state.connections, chatConn)
-end
-
-if WorldRemotes and WorldRemotes:FindFirstChild("DropAdded") then
-    local dropConn = WorldRemotes.DropAdded.OnClientEvent:Connect(function(...)
-        elevate()
-        if state.autoClaim and not state.autoPnB then
-            task.spawn(vacuumNearbyDrops)
-        end
-    end)
-    table.insert(state.connections, dropConn)
-end
-
-local function handleInventoryUpdate()
-    refreshBackpackReference()
-    task.defer(function()
-        if updatePickButton then updatePickButton() end
-        if pickerModal and pickerModal.Visible and populateBlockPicker then
-            populateBlockPicker(searchBox and searchBox.Text or "")
-        end
-    end)
-end
-
-if WorldRemotes and WorldRemotes:FindFirstChild("InventorySync") then
-    local invConn = WorldRemotes.InventorySync.OnClientEvent:Connect(function(...)
-        elevate()
-        handleInventoryUpdate()
-    end)
-    table.insert(state.connections, invConn)
-end
-
-if WorldRemotes and WorldRemotes:FindFirstChild("ItemsGiven") then
-    local itemsGivenConn = WorldRemotes.ItemsGiven.OnClientEvent:Connect(function(...)
-        elevate()
-        handleInventoryUpdate()
-    end)
-    table.insert(state.connections, itemsGivenConn)
 end
 
 -- 🛡️ Staff Join Listener (Otomatis matikan bot jika ada staff/moderator masuk world)
@@ -3270,47 +3481,6 @@ local playerAddedConn = Players.PlayerAdded:Connect(function(player)
     end
 end)
 table.insert(state.connections, playerAddedConn)
-
--- 🛡️ ModNotice Listener (Otomatis matikan bot jika ada peringatan moderator)
-if WorldRemotes and WorldRemotes:FindFirstChild("ModNotice") then
-    local modNoticeConn = WorldRemotes.ModNotice.OnClientEvent:Connect(function(noticeText)
-        elevate()
-        if state.autoPnB then
-            state.autoPnB = false
-            if updatePnBButton then updatePnBButton() end
-            if updateStatusLabel then updateStatusLabel("🚨 MOD NOTICE DITERIMA! PnB STOP!") end
-            print("[PnB Shield] ModNotice diterima! Auto PnB dihentikan.")
-        end
-    end)
-    table.insert(state.connections, modNoticeConn)
-end
-
--- 🛡️ World Closed & Leave World Listeners
-if WorldRemotes and WorldRemotes:FindFirstChild("WorldClosed") then
-    local wcConn = WorldRemotes.WorldClosed.OnClientEvent:Connect(function()
-        elevate()
-        if state.autoPnB then
-            state.wasRunningBeforeDisconnect = true
-            state.autoPnB = false
-            if updatePnBButton then updatePnBButton() end
-            if updateStatusLabel then updateStatusLabel("World Ditutup! PnB Dihentikan.") end
-        end
-    end)
-    table.insert(state.connections, wcConn)
-end
-
-if WorldRemotes and WorldRemotes:FindFirstChild("LeaveWorld") then
-    local lwConn = WorldRemotes.LeaveWorld.OnClientEvent:Connect(function()
-        elevate()
-        if state.autoPnB then
-            state.wasRunningBeforeDisconnect = true
-            state.autoPnB = false
-            if updatePnBButton then updatePnBButton() end
-            if updateStatusLabel then updateStatusLabel("Keluar World! PnB Dihentikan.") end
-        end
-    end)
-    table.insert(state.connections, lwConn)
-end
 
 local function placeTile(tx: number, ty: number, blockId: number): boolean
     if not state.autoPnB or not blockId then return false end
@@ -3332,10 +3502,13 @@ local function placeTile(tx: number, ty: number, blockId: number): boolean
         return false
     end
 
-    -- 🛡️ Reset action debounce engine sebelum menaruh
+    -- Hormati jeda actAt/punchReady alami sebelum menaruh
     if World then
-        World.actAt = 0
-        World.punchReady = 0
+        local readyAt = math.max(tonumber(World.actAt) or 0, tonumber(World.punchReady) or 0)
+        local gap = readyAt - os.clock()
+        if gap > 0 and gap <= 0.35 then
+            task.wait(gap)
+        end
     end
 
     local bp = refreshBackpackReference()
@@ -3358,8 +3531,8 @@ local function placeTile(tx: number, ty: number, blockId: number): boolean
         origSfxPlay("tile_created")
     end
 
-    -- 🛡️ Humanized Place Delay (+ variasi acak natural 12-35ms)
-    task.wait(state.placeDelay + (math.random(12, 35) / 1000))
+    -- 🛡️ Humanized Place Delay aman >= 0.15s (+ variasi acak natural 12-35ms)
+    task.wait(math.max(0.15, tonumber(state.placeDelay) or 0.16) + (math.random(12, 35) / 1000))
 
     local placedTile = targetWorld and targetWorld[ty] and targetWorld[ty][tx] or 0
     return (placedTile == blockId) or (placedOk == true)
@@ -3384,10 +3557,13 @@ local function placeTileFast(tx: number, ty: number, blockId: number): boolean
         return false
     end
 
-    -- 🛡️ Reset action debounce engine sebelum menaruh
+    -- Hormati jeda actAt/punchReady alami sebelum menaruh
     if World then
-        World.actAt = 0
-        World.punchReady = 0
+        local readyAt = math.max(tonumber(World.actAt) or 0, tonumber(World.punchReady) or 0)
+        local gap = readyAt - os.clock()
+        if gap > 0 and gap <= 0.35 then
+            task.wait(gap)
+        end
     end
 
     local bp = refreshBackpackReference()
@@ -3440,13 +3616,10 @@ local function ensureTilesBroken(tiles: {{x: number, y: number}}, layer: string)
             while state.autoPnB and hits < 12 do
                 local cur = tw and tw[t.y] and tw[t.y][t.x] or 0
                 if cur == 0 then break end
-                if World then
-                    World.actAt = 0
-                    World.punchReady = 0
-                end
-                safeHit(t.x, t.y, true)
+                safeHit(t.x, t.y, layer ~= "bg")
                 hits += 1
-                task.wait(math.max(0.06, state.punchDelay))
+                local baseDelay = math.max(0.22, tonumber(state.punchDelay) or 0.23)
+                task.wait(baseDelay + (math.random(4, 15) / 1000))
             end
         end
         if not state.autoPnB then return false end
@@ -3494,13 +3667,7 @@ local function breakTile(tx: number, ty: number, blockId: number?)
             end
         end
 
-        -- 🛡️ Bypass punch cooldown internal game engine (reset debounce)
-        if World then
-            World.actAt = 0
-            World.punchReady = 0
-        end
-
-        local punchedOk = safeHit(tx, ty, true)
+        local punchedOk = safeHit(tx, ty, layer ~= "bg")
         attempts = attempts + 1
         
         -- ⚡ Instant vacuum jika ada gem / drop keluar saat memukul (non-blocking)
@@ -3508,20 +3675,17 @@ local function breakTile(tx: number, ty: number, blockId: number?)
             task.spawn(vacuumNearbyDrops)
         end
         
-        -- ⚡ Break Delay Snappy & Aman
-        task.wait(math.max(0.06, state.punchDelay))
+        -- ⚡ Break Delay aman >= 0.22s (+ variasi mikro alami)
+        local baseDelay = math.max(0.22, tonumber(state.punchDelay) or 0.23)
+        task.wait(baseDelay + (math.random(4, 15) / 1000))
     end
 
-    -- ✅ Verifikasi blok benar-benar hancur di server (dulu tile dipaksa 0 lokal -> blok balik lagi saat server koreksi)
+    -- ✅ Verifikasi blok benar-benar hancur di server & bersihkan drop sebelum taruh blok keras lagi
     ensureTilesBroken({{x = tx, y = ty}}, layer)
-
-    -- ⚡ Instant vacuum seketika balok pecah (mencegah penumpukan)
     if state.autoClaim then
-        task.spawn(vacuumNearbyDrops)
+        waitBrokenTilesDropsCleared({{x = tx, y = ty}}, blockId)
     end
-
-    -- 🛡️ Post-Break Cooldown Humanis (140ms + jitter): Beri jeda wajar agar cooldown punch server selesai sebelum put berikutnya
-    task.wait(0.14 + (math.random(10, 25) / 1000))
+    task.wait(0.03)
 end
 
 -- PATCH: cache hasil getgc agar tidak scan ratusan ribu fungsi di tiap put (penyebab FPS drop)
@@ -3531,8 +3695,14 @@ local function getNativePutDown(): any
     if cachedPutDown then return cachedPutDown end
     if lastPutDownScan ~= 0 and (os.clock() - lastPutDownScan) < 15 then return nil end
     lastPutDownScan = os.clock()
-    if getgc then
-        local okF, fns = pcall(getgc, false)
+    if type(filtergc) == "function" then
+        local okF, fn = pcall(filtergc :: any, "function", { Name = "putDown" }, true)
+        if okF and typeof(fn) == "function" then
+            cachedPutDown = fn
+            return fn
+        end
+    elseif getgc then
+        local okF, fns = safeGetGc(false)
         if okF and type(fns) == "table" then
             for _, fn in ipairs(fns) do
                 if typeof(fn) == "function" and (islclosure == nil or islclosure(fn)) and debug.getinfo(fn).name == "putDown" then
@@ -3591,6 +3761,14 @@ local function performDrop(id: number, count: number, targetX: number, targetY: 
                 return true
             end
         end
+    end
+
+    -- 🛡️ White Door Guard (v916): dilarang drop tepat di atas Main Door / White Door (ID 6)
+    if not isDisplay and World and World.fg and World.fg[tileY] and World.fg[tileY][tileX] == 6 then
+        local wMax = (tonumber(World.w) or 100) - 1
+        tileX = if (tileX + 1) <= wMax then (tileX + 1) else math.max(0, tileX - 1)
+        dropX = tileX + 0.50
+        print(string.format("[PnB Drop] Koordinat ada di White Door (ID 6) — otomatis digeser ke (%d, %d).", tileX, tileY))
     end
 
     -- 2. Fallback: Native putDown game client (Drop Player Asli ke lantai)
@@ -3893,15 +4071,8 @@ local function startPnBWorker()
                         state.nextDropAttempt = 0
                     end
 
-                    -- Bersihkan flag taking yang mungkin tersangkut agar Auto Claim tidak macet di loop berikutnya
-                    pcall(function()
-                        local dList = (World and World.dropList and (World.dropList() or PnB_getDropList())) or dropsTable
-                        if dList then
-                            for _, d in ipairs(dList) do
-                                if d and d.taking then d.taking = nil end
-                            end
-                        end
-                    end)
+                    -- Bersihkan status stale drop secara aman agar Auto Claim tidak macet di loop berikutnya
+                    healWorldDrops((World and World.dropList and PnB_getDropList()) or dropsTable, true)
 
                     -- ✨ Aktifkan kembali Auto Claim setelah karakter kembali ke posisi berdiri
                     if prevAutoClaim then
@@ -3949,13 +4120,11 @@ local function startPnBWorker()
                     local curLiveY = PnB_getPY() or (skPos.y + 0.5)
                     local list = (World and World.dropList and PnB_getDropList()) or dropsTable or {}
                     
-                    -- Reset failedUntil agar drop di area stok langsung diambil tanpa terblokir cooldown
-                    for _, d in ipairs(list) do
-                        d.failedUntil = nil
-                    end
+                    -- Pulihkan state drop yang siap diambil secara aman sebelum restock
+                    healWorldDrops(list, true)
 
                     for _, d in ipairs(list) do
-                        if type(d.uid) == "number" and d.n > 0 and (d.id == state.selectedBlockId or blockSelIndex(d.id)) then
+                        if d and type(d.uid) == "number" and (d.n or 0) > 0 and (d.id == state.selectedBlockId or blockSelIndex(d.id)) then
                             local dDistSk = math.sqrt((d.x - (skPos.x + 0.5))^2 + (d.y - (skPos.y + 0.5))^2)
                             local dDistPlayer = math.sqrt((d.x - curLiveX)^2 + (d.y - curLiveY)^2)
                             if dDistSk <= 2.5 or dDistPlayer <= 2.5 then
@@ -4035,21 +4204,20 @@ local function startPnBWorker()
                     break
                 end
 
-                -- 🛡️ Kalibrasi micro-posisi karakter agar tidak menabrak / overlap tile depan
+                -- 🛡️ Jaga karakter diam presisi di tengah tile berdiri (margin 0.20 aman dari blok solid kiri/kanan)
                 local optimalX = getOptimalStandX(anchorTileX, state.direction)
                 local curLiveX = PnB_getPX() or optimalX
-                if (state.direction == "Kanan" and curLiveX > anchorTileX + 0.45) or (state.direction == "Kiri" and curLiveX < anchorTileX + 0.55) then
-                    alignToStand(anchorTileX, state.direction)
+                if math.abs(curLiveX - optimalX) > 0.14 then
+                    alignToStand(anchorTileX, state.direction, optimalX)
                 end
 
-                state.deferVacuumUntil = os.clock() + 15 -- tahan vacuum: ambil drop SETELAH blok hancur
                 local currentB = targetWorld and targetWorld[ty] and targetWorld[ty][tx] or 0
                 if currentB == 0 then
                     if updateStatusLabel then updateStatusLabel("Menaruh: " .. state.selectedBlockName .. " (" .. stock .. ")") end
                     local placed = placeTile(tx, ty, state.selectedBlockId)
                     if not placed then
                         consecutiveFails = consecutiveFails + 1
-                        alignToStand(anchorTileX, state.direction)
+                        alignToStand(anchorTileX, state.direction, optimalX)
                         task.wait(0.08)
                     else
                         consecutiveFails = 0
@@ -4068,9 +4236,6 @@ local function startPnBWorker()
 
                 if updateStatusLabel then updateStatusLabel("Memukul balok di (" .. tx .. "," .. ty .. ")...") end
                 breakTile(tx, ty, state.selectedBlockId)
-
-                -- 3. Setelah blok hancur: ambil drop satu per satu, pastikan tidak ada yang mengambang
-                collectDropsAfterBreak({{x = tx, y = ty}})
             elseif state.mode == "2-Far" then
                 local far1X = px + (dir * 1)
                 local far2X = px + (dir * 2)
@@ -4085,24 +4250,12 @@ local function startPnBWorker()
                     break
                 end
 
-                -- 🛡️ Pastikan posisi karakter tetap aman di safeAnchorX sebelum menaruh balok
+                -- 🛡️ Jaga posisi karakter presisi di tengah sebelum menaruh balok
                 local curLiveX = PnB_getPX() or safeAnchorX
-                if (dir == 1 and curLiveX > anchorTileX + 0.45) or (dir == -1 and curLiveX < anchorTileX + 0.55) then
-                    local backKey = (curLiveX > safeAnchorX) and Enum.KeyCode.A or Enum.KeyCode.D
-                    local retTimeout = os.clock() + 0.35
-                    sendKeySafe(backKey, true)
-                    while os.clock() < retTimeout do
-                        local live = PnB_getPX() or safeAnchorX
-                        if (backKey == Enum.KeyCode.A and live <= safeAnchorX + 0.05) or (backKey == Enum.KeyCode.D and live >= safeAnchorX - 0.05) then
-                            break
-                        end
-                        task.wait(0.02)
-                    end
-                    sendKeySafe(backKey, false)
-                    task.wait(0.03)
+                if math.abs(curLiveX - safeAnchorX) > 0.14 then
+                    alignToStand(anchorTileX, state.direction, safeAnchorX)
                 end
 
-                state.deferVacuumUntil = os.clock() + 15 -- tahan vacuum: ambil drop SETELAH kedua blok hancur
                 -- 1. Taruh balok 1 & balok 2 (hanya jika kosong pada layernya)
                 local b1 = targetWorld and targetWorld[targetY] and targetWorld[targetY][far1X] or 0
                 if b1 == 0 and PnB_getItemCount(state.selectedBlockId) > 0 then
@@ -4140,13 +4293,10 @@ local function startPnBWorker()
                         local curB = targetWorld and targetWorld[ft.y] and targetWorld[ft.y][ft.x] or 0
                         if curB ~= 0 then
                             remainingFar = remainingFar + 1
-                            if World then
-                                World.actAt = 0
-                                World.punchReady = 0
-                            end
-                            safeHit(ft.x, ft.y, true)
+                            safeHit(ft.x, ft.y, layer ~= "bg")
                             if state.autoClaim then task.spawn(vacuumNearbyDrops) end
-                            task.wait(math.max(0.06, state.punchDelay))
+                            local baseDelay = math.max(0.22, tonumber(state.punchDelay) or 0.23)
+                            task.wait(baseDelay + (math.random(4, 15) / 1000))
                         end
                     end
                     if remainingFar == 0 then break end
@@ -4155,49 +4305,33 @@ local function startPnBWorker()
 
                 ensureTilesBroken({{x = far1X, y = targetY}, {x = far2X, y = targetY}}, layer)
 
-                -- 3. Klaim seluruh drop: Maju alami saat kedua tile kosong, lalu kembali ke anchor
+                -- 3. Klaim seluruh drop: ambil paralel di tempat + maju ke far1X HANYA jika ada drop di tile far-2
                 if state.autoClaim then
-                    task.wait(0.04)
+                    waitBrokenTilesDropsCleared({{x = far1X, y = targetY}}, state.selectedBlockId)
 
-                    -- Bersihkan status failedUntil agar drop balok ke-2 langsung siap diambil
-                    local dList = (World and World.dropList and PnB_getDropList()) or dropsTable
-                    if dList then
-                        for _, d in ipairs(dList) do
-                            d.failedUntil = nil
-                        end
-                    end
-
-                    -- Maju hanya kalau ada drop di tile far-2 (di luar jarak ambil). Tidak ada drop = tidak gerak.
                     local needStep = false
-                    local pollEnd = os.clock() + 0.10
+                    local pollEnd = os.clock() + 0.08
                     repeat
                         needStep = farDropPending(far2X, targetY)
                         if needStep then break end
                         task.wait(0.02)
                     until os.clock() >= pollEnd
 
-                    -- Langkah maju menuju tile yang sekarang kosong untuk menyerap drop balok 2
-                    local fwdKey = (dir == 1) and Enum.KeyCode.D or Enum.KeyCode.A
-                    local backKey = (dir == 1) and Enum.KeyCode.A or Enum.KeyCode.D
-                    local targetFwdX = safeAnchorX + (dir * 1.50)
-
+                    local targetFwdX = far1X + 0.50
                     if needStep then
-                        local fwdTimeout = os.clock() + 0.40
+                        local fwdKey = (dir == 1) and Enum.KeyCode.D or Enum.KeyCode.A
+                        local fwdTimeout = os.clock() + 0.45
                         sendKeySafe(fwdKey, true)
                         while os.clock() < fwdTimeout and state.autoPnB do
-                            local live = PnB_getPX() or safeAnchorX
-                            if dir == 1 and live >= targetFwdX then break end
-                            if dir == -1 and live <= targetFwdX then break end
+                            local live = PnB_getPX() or targetFwdX
+                            if dir == 1 and live >= targetFwdX - 0.15 then break end
+                            if dir == -1 and live <= targetFwdX + 0.15 then break end
                             task.wait(0.02)
                         end
                         sendKeySafe(fwdKey, false)
-                    end
+                        waitPlayerSettled(0.14)
 
-                    -- Kedua blok sudah hancur: ambil drop satu per satu (balok 1 lalu balok 2), pastikan bersih
-                    collectDropsAfterBreak({{x = far1X, y = targetY}, {x = far2X, y = targetY}})
-
-                    -- Mundur kembali ke safeAnchorX sebelum balok ditaruh pada cycle berikutnya
-                    if needStep then
+                        waitBrokenTilesDropsCleared({{x = far2X, y = targetY}, {x = far1X, y = targetY}}, state.selectedBlockId)
                         returnToStand(anchorTileX, anchorTileY, state.direction)
                     end
                 end
@@ -4243,54 +4377,12 @@ local function startPnBWorker()
                         break
                     end
 
-                    local hasRight = false
-                    local hasLeft = false
-                    local needsSweep = false
-                    local sweepDir = (state.direction == "Kiri") and -1 or 1
-
-                    for _, t in ipairs(activeTiles) do
-                        if t.dx > 0 and (t.dy == 0 or t.dy == -1) then hasRight = true end
-                        if t.dx < 0 and (t.dy == 0 or t.dy == -1) then hasLeft = true end
-                        if math.abs(t.dx) >= 2 then
-                            needsSweep = true
-                            sweepDir = (t.dx > 0) and 1 or -1
-                        end
-                    end
-
                     local targetAnchorX = anchorTileX + 0.50
-                    if hasRight and not hasLeft then
-                        targetAnchorX = anchorTileX + 0.35
-                    elseif hasLeft and not hasRight then
-                        targetAnchorX = anchorTileX + 0.65
-                    end
-
                     local curLiveX = PnB_getPX() or targetAnchorX
-                    -- Koreksi SATU ARAH seperti mode 1-Tile: geser hanya kalau badan menindih tile target.
-                    -- (Toleransi simetris 0.12 bikin karakter overshoot -> koreksi balik -> bergerak tiap loop)
-                    local needAlign: boolean
-                    if hasRight and not hasLeft then
-                        needAlign = curLiveX > anchorTileX + 0.45
-                    elseif hasLeft and not hasRight then
-                        needAlign = curLiveX < anchorTileX + 0.55
-                    else
-                        needAlign = math.abs(curLiveX - targetAnchorX) > 0.30
-                    end
-                    if needAlign then
-                        local backKey = (curLiveX > targetAnchorX) and Enum.KeyCode.A or Enum.KeyCode.D
-                        local retTimeout = os.clock() + 0.30
-                        sendKeySafe(backKey, true)
-                        while os.clock() < retTimeout do
-                            local live = PnB_getPX() or targetAnchorX
-                            if (backKey == Enum.KeyCode.A and live <= targetAnchorX + 0.05) or (backKey == Enum.KeyCode.D and live >= targetAnchorX - 0.05) then
-                                break
-                            end
-                            task.wait(0.02)
-                        end
-                        sendKeySafe(backKey, false)
-                        task.wait(0.02)
+                    if math.abs(curLiveX - targetAnchorX) > 0.14 then
+                        alignToStand(anchorTileX, state.direction, targetAnchorX)
                     end
 
-                    state.deferVacuumUntil = os.clock() + 20 -- tahan vacuum: ambil drop SETELAH semua blok hancur
                     -- ⚡ 1. TARUH BALOK TARGET SATU PER SATU
                     for _, t in ipairs(activeTiles) do
                         if not state.autoPnB then break end
@@ -4306,16 +4398,8 @@ local function startPnBWorker()
                     -- ⚡ 2. SETELAH SEMUA DITARUH, PUKUL SEMUA BALOK TARGET SECARA PARALEL (SIMULTAN)
                     waitPlaceDebounce()
                     local bpFist = refreshBackpackReference()
-                    if bpFist then
-                        bpFist:select(18) -- Fist
-                    end
-
-                    -- 🛡️ Pastikan debounce placedAt tetap bersih agar tidak ada penolakan pukulan dari engine
-                    if World and World.placedAt then
-                        pcall(function()
-                            if World.placedAt.fg then table.clear(World.placedAt.fg) end
-                            if World.placedAt.bg then table.clear(World.placedAt.bg) end
-                        end)
+                    if bpFist and type(bpFist.select) == "function" then
+                        pcall(function() bpFist:select(18) end) -- Fist
                     end
 
                     local maxPunchCycles = 40
@@ -4329,18 +4413,15 @@ local function startPnBWorker()
                             local curB = targetWorld and targetWorld[ty] and targetWorld[ty][tx] or 0
                             if curB ~= 0 then
                                 remainingBlocks = remainingBlocks + 1
-                                if World then
-                                    World.actAt = 0
-                                    World.punchReady = 0
-                                end
-                                local punchedOk = safeHit(tx, ty, true)
+                                local punchedOk = safeHit(tx, ty, layer ~= "bg")
 
                                 if state.autoClaim then
                                     task.spawn(vacuumNearbyDrops)
                                 end
 
-                                -- ⚡ Break Delay Snappy
-                                task.wait(math.max(0.06, state.punchDelay))
+                                -- ⚡ Break Delay aman >= 0.22s
+                                local baseDelay = math.max(0.22, tonumber(state.punchDelay) or 0.23)
+                                task.wait(baseDelay + (math.random(4, 15) / 1000))
                             end
                         end
 
@@ -4351,13 +4432,13 @@ local function startPnBWorker()
                         punchCycles = punchCycles + 1
                     end
 
-                    -- ⚡ 3. Semua blok sudah hancur: ambil drop satu per satu per tile, pastikan tidak ada yang mengambang
+                    -- ⚡ 3. Semua blok sudah hancur: bersihkan drop di tile sebelum blok keras berikutnya ditaruh
                     local brokenTiles = {}
                     for _, t in ipairs(activeTiles) do
                         table.insert(brokenTiles, {x = px + t.dx, y = py + t.dy})
                     end
                     ensureTilesBroken(brokenTiles, layer)
-                    collectDropsAfterBreak(brokenTiles)
+                    waitBrokenTilesDropsCleared(brokenTiles, state.selectedBlockId)
                 end
             end
 
@@ -4366,7 +4447,6 @@ local function startPnBWorker()
 
         sendKeySafe(Enum.KeyCode.A, false)
         sendKeySafe(Enum.KeyCode.D, false)
-        state.deferVacuumUntil = 0
         state.autoPnB = false
         if updatePnBButton then updatePnBButton() end
         if updateStatusLabel then updateStatusLabel("Status: Berhenti (Idle)") end
@@ -4673,27 +4753,48 @@ do
     local function isPress(i: any) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
     local function isMove(i: any) return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch end
 
-    local function drawIcon(parent: Instance, id: number, px: number)
+    local function drawIcon(parent: Instance, id: number, px: number): boolean
+        local drew = false
+        local tempHost: Frame? = nil
         pcall(function()
-            if not ItemIcon then ensureItemIcon() end
-            if ItemIcon and type(ItemIcon.new) == "function" and id and id > 0 then
-                local ic = ItemIcon.new(parent, UDim2.fromOffset(px, px), 2)
+            elevate()
+            if not ItemIcon or type(rawget(ItemIcon, "setImage")) ~= "function" then
+                ensureItemIcon(true)
+            end
+            if ItemIcon and type(rawget(ItemIcon, "new")) == "function" and type(rawget(ItemIcon, "setImage")) == "function" and id and id > 0 then
+                -- ItemIcon adalah modul game (non-Plugin capability), jadi render di host netral dulu lalu pindah ke parent gethui()
+                local host = Instance.new("Frame")
+                tempHost = host
+                local ic = ItemIcon.new(host, UDim2.fromOffset(px, px), 2)
                 ItemIcon.set(ic, id)
                 if ic then
                     local fr = (type(ic) == "table" and ic.frame) or (typeof(ic) == "Instance" and ic)
                     if fr then
+                        elevate()
                         fr.AnchorPoint = Vector2.new(0.5, 0.5)
                         fr.Position = UDim2.fromScale(0.5, 0.5)
+                        fr.Size = UDim2.fromOffset(px, px)
                         fr.ZIndex = 4
                         fr.Visible = true
+                        fr.Parent = parent
+                        drew = true
                     end
-                    if type(ic) == "table" and ic.base then
-                        ic.base.ZIndex = 4
-                        ic.base.Visible = true
+                    if type(ic) == "table" then
+                        if ic.base then
+                            ic.base.ZIndex = 4
+                            ic.base.Visible = true
+                        end
+                        if ic.over then
+                            ic.over.ZIndex = 5
+                        end
                     end
                 end
             end
         end)
+        if tempHost then
+            pcall(function() (tempHost :: Frame):Destroy() end)
+        end
+        return drew
     end
 
     -- ---------- window (embedded di GROWBLOX HUB) ----------
@@ -4760,8 +4861,14 @@ do
                 pickStroke.Color = T.blue
                 if iconContainer:GetAttribute("RenderedId") ~= state.selectedBlockId or #iconContainer:GetChildren() == 0 then
                     iconContainer:ClearAllChildren()
-                    iconContainer:SetAttribute("RenderedId", state.selectedBlockId)
-                    task.spawn(drawIcon, iconContainer, state.selectedBlockId, 26)
+                    local targetId = state.selectedBlockId
+                    task.spawn(function()
+                        if drawIcon(iconContainer, targetId, 26) and iconContainer.Parent then
+                            iconContainer:SetAttribute("RenderedId", targetId)
+                        elseif iconContainer.Parent then
+                            iconContainer:SetAttribute("RenderedId", nil)
+                        end
+                    end)
                 end
             else
                 pickLabel.Text = "📦 Pilih Item (Block)"
@@ -4806,7 +4913,11 @@ do
         end)
     
             -- ---------- modal picker ----------
-        pickerModal = mk("Frame", sg, {Name = "ItemPickerModal", Size = UDim2.fromOffset(260, 300), Position = UDim2.new(0, 300, 0.35, 0), BackgroundColor3 = T.bg, Active = true, Draggable = true, Visible = false}, 10)
+        local cam0 = workspace.CurrentCamera
+        local vp0 = cam0 and cam0.ViewportSize or Vector2.new(1280, 720)
+        local pmW = math.min(260, math.max(210, vp0.X - 24))
+        local pmH = math.min(300, math.max(210, vp0.Y - 24))
+        pickerModal = mk("Frame", sg, {Name = "ItemPickerModal", Size = UDim2.fromOffset(pmW, pmH), Position = UDim2.new(0, 300, 0.35, 0), BackgroundColor3 = T.bg, Active = true, Draggable = true, Visible = false}, 10)
         stroke(pickerModal)
         mk("TextLabel", pickerModal, {Size = UDim2.new(1, -70, 0, 30), Position = UDim2.fromOffset(10, 0), Text = "📦 Pilih Block (bisa banyak)", TextColor3 = T.text, Font = Enum.Font.GothamBold, TextSize = 12})
         local refreshBtn = mk("TextButton", pickerModal, {Size = UDim2.fromOffset(24, 22), Position = UDim2.new(1, -56, 0, 4), Text = "🔄", TextSize = 11}, 5)
@@ -4820,8 +4931,11 @@ do
     
         populateBlockPicker = function(query: string?, forceHeal: boolean?)
             elevate()
-            if not ItemDB then ensureItemDB() end
-            if not ItemIcon then ensureItemIcon() end
+            if not ItemDB or not rawget(ItemDB, 2) then ensureItemDB(true) end
+            if not ItemIcon or type(rawget(ItemIcon, "setImage")) ~= "function" then ensureItemIcon(true) end
+            if ItemDB and rawget(ItemDB, 2) and not dbIndexBuilt and not dbIndexBuilding then
+                ensureFarmableDbIndex(false)
+            end
     
             for _, child in ipairs(scroll:GetChildren()) do
                 if child:IsA("TextButton") or child:IsA("TextLabel") or child:IsA("Frame") then child:Destroy() end
@@ -4829,6 +4943,8 @@ do
     
             local q = query or (searchBox and searchBox.Text) or ""
             local cleanQuery = string.lower(q):gsub("%s+", "")
+            local numStr = cleanQuery:gsub("^#", "")
+            local numQuery = tonumber(numStr)
     
             local bp = refreshBackpackReference()
             -- 🩹 Self-heal: inventory kosong / tidak terbaca -> reset cache lalu pindai ulang
@@ -4921,18 +5037,22 @@ do
             end
 
             local candidateList, addedIds = {}, {}
-            local function addCandidate(id: number, inBagCount: number, fromDB: boolean)
+            local function addCandidate(id: number, inBagCount: number, fromDB: boolean, preName: string?, preBg: boolean?)
                 if not id or addedIds[id] then return end
-                if not isPlaceableFarmableItem(id) and not fromDB then return end
+                if not preName and not isPlaceableFarmableItem(id) and not fromDB then return end
                 local it = ItemDB and ItemDB[id]
-                local rawName = (it and it.name) or ("Item " .. id)
-                local cleanName = removeColorAndSymbols(rawName):lower():gsub("%s+", "")
-                local rawLower = string.lower(rawName):gsub("%s+", "")
-                if cleanQuery ~= "" then
-                    if not string.find(rawLower, cleanQuery, 1, true) and not string.find(cleanName, cleanQuery, 1, true) then return end
+                local rawName = preName or (it and it.name) or ("Item " .. id)
+                if not preName and cleanQuery ~= "" then
+                    local cleanName = removeColorAndSymbols(rawName):lower():gsub("%s+", "")
+                    local rawLower = string.lower(rawName):gsub("%s+", "")
+                    if (numQuery == nil or id ~= numQuery)
+                        and not string.find(rawLower, cleanQuery, 1, true)
+                        and not string.find(cleanName, cleanQuery, 1, true) then
+                        return
+                    end
                 end
                 addedIds[id] = true
-                table.insert(candidateList, {id = id, item = it, name = rawName, count = inBagCount, isBg = it and it.background == true, fromDB = fromDB == true})
+                table.insert(candidateList, {id = id, item = it, name = rawName, count = inBagCount, isBg = if preBg ~= nil then preBg else (it and it.background == true), fromDB = fromDB == true})
             end
     
             -- 1. item aktif di paling atas, 2. item farmable dari tas
@@ -4949,24 +5069,41 @@ do
                 return a.count > b.count
             end)
     
-            -- 3. pencarian ke database ItemDB
-            if cleanQuery ~= "" and ItemDB then
-                local dbMatches = {}
-                for id, it in pairs(ItemDB) do
-                    if type(id) == "number" and type(it) == "table" and it.name and not addedIds[id] then
-                        if isPlaceableFarmableItem(id) then
-                            local rawName = it.name
-                            local cleanName = removeColorAndSymbols(rawName):lower():gsub("%s+", "")
-                            local rawLower = string.lower(rawName):gsub("%s+", "")
-                            if string.find(rawLower, cleanQuery, 1, true) or string.find(cleanName, cleanQuery, 1, true) then
-                                table.insert(dbMatches, id)
-                                if #dbMatches >= 30 then break end
+            -- 3. pencarian instan ke pre-indexed database (fallback ke scan ItemDB langsung hanya jika index belum selesai build)
+            if cleanQuery ~= "" then
+                if dbIndexBuilt then
+                    local dbCount = 0
+                    for _, entry in ipairs(farmableDbIndex) do
+                        if not addedIds[entry.id] then
+                            if (numQuery ~= nil and entry.id == numQuery)
+                                or string.find(entry.rawLower, cleanQuery, 1, true)
+                                or string.find(entry.cleanLower, cleanQuery, 1, true) then
+                                addCandidate(entry.id, bagStock[entry.id] or 0, true, entry.name, entry.isBg)
+                                dbCount += 1
+                                if dbCount >= 45 then break end
                             end
                         end
                     end
+                elseif ItemDB then
+                    local dbMatches = {}
+                    for id, it in pairs(ItemDB) do
+                        if type(id) == "number" and type(it) == "table" and it.name and not addedIds[id] then
+                            if isPlaceableFarmableItem(id) then
+                                local rawName = it.name
+                                local cleanName = removeColorAndSymbols(rawName):lower():gsub("%s+", "")
+                                local rawLower = string.lower(rawName):gsub("%s+", "")
+                                if (numQuery ~= nil and id == numQuery)
+                                    or string.find(rawLower, cleanQuery, 1, true)
+                                    or string.find(cleanName, cleanQuery, 1, true) then
+                                    table.insert(dbMatches, id)
+                                    if #dbMatches >= 30 then break end
+                                end
+                            end
+                        end
+                    end
+                    table.sort(dbMatches)
+                    for _, id in ipairs(dbMatches) do addCandidate(id, bagStock[id] or 0, true) end
                 end
-                table.sort(dbMatches)
-                for _, id in ipairs(dbMatches) do addCandidate(id, bagStock[id] or 0, true) end
             end
     
             -- 🛡️ GUARANTEED SAFETY-NET: Jika tas memiliki item non-seed/non-tool apapun, wajib ditampilkan!
@@ -5051,7 +5188,11 @@ do
         searchBox:GetPropertyChangedSignal("Text"):Connect(function() populateBlockPicker(searchBox.Text) end)
         refreshBtn.MouseButton1Click:Connect(function()
             elevate()
+            ensureItemDB(true)
+            ensureItemIcon(true)
+            ensureFarmableDbIndex(true)
             refreshBackpackReference(true)
+            lastPickerSig = nil
             populateBlockPicker(searchBox and searchBox.Text or "", true)
         end)
     
@@ -5060,8 +5201,9 @@ do
             while sg and sg.Parent do
                 task.wait(3.0)
                 if pickerModal and pickerModal.Visible and populateBlockPicker and not searchBox:IsFocused() then
-                    -- ⚡ bangun ulang daftar HANYA kalau isi tas / pilihan berubah (dulu tiap 2 detik = berat)
-                    local parts = {tostring(state.selectedBlockId)}
+                    -- ⚡ bangun ulang daftar HANYA kalau isi tas / pilihan / status icon berubah
+                    local iconOkStr = (ItemIcon and type(rawget(ItemIcon, "setImage")) == "function") and "1" or "0"
+                    local parts = {iconOkStr, tostring(state.selectedBlockId), tostring(searchBox and searchBox.Text or "")}
                     for _, b in ipairs(state.selectedBlocks) do
                         table.insert(parts, b.id .. ":" .. PnB_getItemCount(b.id))
                     end
@@ -5090,9 +5232,14 @@ do
                 local hubWin = Hub.window
                 local cam = workspace.CurrentCamera
                 local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+                local mw = math.min(260, math.max(210, vp.X - 16))
+                local mh = math.min(300, math.max(210, vp.Y - 16))
+                pickerModal.Size = UDim2.fromOffset(mw, mh)
                 local mx = hubWin.AbsolutePosition.X + hubWin.AbsoluteSize.X + 8
-                if mx + 260 > vp.X then mx = math.max(4, hubWin.AbsolutePosition.X - 268) end
-                pickerModal.Position = UDim2.fromOffset(mx, math.max(4, hubWin.AbsolutePosition.Y))
+                if mx + mw > vp.X - 4 then mx = math.max(4, hubWin.AbsolutePosition.X - mw - 8) end
+                if mx + mw > vp.X - 4 then mx = math.max(4, vp.X - mw - 8) end
+                local my = math.clamp(hubWin.AbsolutePosition.Y, 4, math.max(4, vp.Y - mh - 4))
+                pickerModal.Position = UDim2.fromOffset(mx, my)
                 refreshBackpackReference()
                 lastPickerSig = nil
                 populateBlockPicker(searchBox and searchBox.Text or "")
@@ -5414,12 +5561,13 @@ do
         local spPlus = sp2("TextButton", {Text = "+", TextSize = 13}, 5)
     
         local function updateSpeedLabel()
-            local d = state.punchDelay
-            state.placeDelay = math.clamp(d + 0.02, 0.10, 0.22)
-            local note = if d <= 0.10 then "Super Cepat" elseif d <= 0.14 then "Cepat" elseif d <= 0.18 then "Normal" else "Aman"
+            local d = math.max(0.22, tonumber(state.punchDelay) or 0.23)
+            state.punchDelay = d
+            state.placeDelay = math.clamp(d - 0.06, 0.15, 0.25)
+            local note = if d <= 0.22 then "Maksimal Aman" elseif d <= 0.24 then "Cepat" elseif d <= 0.28 then "Normal" else "Stabil"
             speedValLabel.Text = string.format("Break Delay: %.2fs (%s)", d, note)
         end
-        for _, p in ipairs({{"⚡ 0.10s", 0.10}, {"🚀 0.14s", 0.14}, {"🎯 0.18s", 0.18}, {"🛡️ 0.24s", 0.24}}) do
+        for _, p in ipairs({{"⚡ 0.22s", 0.22}, {"🚀 0.24s", 0.24}, {"🎯 0.28s", 0.28}, {"🛡️ 0.34s", 0.34}}) do
             sp1("TextButton", {Text = p[1], TextSize = 9, Font = Enum.Font.GothamMedium}, 5).MouseButton1Click:Connect(function()
                 elevate()
                 state.punchDelay = p[2]
@@ -5428,12 +5576,12 @@ do
         end
         spMinus.MouseButton1Click:Connect(function()
             elevate()
-            state.punchDelay = math.max(0.06, state.punchDelay - 0.02)
+            state.punchDelay = math.max(0.22, math.floor(((state.punchDelay - 0.02) * 100) + 0.5) / 100)
             updateSpeedLabel()
         end)
         spPlus.MouseButton1Click:Connect(function()
             elevate()
-            state.punchDelay = math.min(0.40, state.punchDelay + 0.02)
+            state.punchDelay = math.min(0.45, math.floor(((state.punchDelay + 0.02) * 100) + 0.5) / 100)
             updateSpeedLabel()
         end)
         updateSpeedLabel()
@@ -5681,7 +5829,7 @@ end, function(t: any)
     if type(t) ~= "table" then return end
     if t.direction == "Kiri" or t.direction == "Kanan" then state.direction = t.direction end
     if type(t.mode) == "string" then state.mode = t.mode end
-    if tonumber(t.punchDelay) then state.punchDelay = math.clamp(tonumber(t.punchDelay) :: number, 0.06, 0.40) end
+    if tonumber(t.punchDelay) then state.punchDelay = math.clamp(tonumber(t.punchDelay) :: number, 0.22, 0.45) end
     if type(t.autoRejoinWorld) == "boolean" and not genv.AutoRejoin_Active then state.autoRejoinWorld = t.autoRejoinWorld end
     if t.stockSide == "Kiri" or t.stockSide == "Kanan" then state.stockSide = t.stockSide end
     -- world tujuan auto-rejoin (dipakai saat disconnect / script jalan lagi lewat autoexecute)
@@ -5711,7 +5859,7 @@ end, function(t: any)
         end
         local act: any = nil
         for _, b in ipairs(state.selectedBlocks) do
-            if b.id == tonumber(t.activeBlockId) then act = b break end
+            if b.id == tonumber(t.activeBlockId) then act = b; break end
         end
         act = act or state.selectedBlocks[1]
         if act then setActiveBlock(act.id, act.name) end
@@ -5746,6 +5894,7 @@ end, function(t: any)
 end)
 
 genv.PnB_Cleanup = function()
+    pnbScriptAlive = false
     state.autoPnB = false
     state.autoClaim = false
     state.autoRejoinWorld = false
@@ -5816,13 +5965,13 @@ Hub.define("Rejoin", {order = 2, icon = "🔄", label = "Auto Rejoin", sub = "Re
 --   6. 🤖 Auto-Resume PnB / Automation Scripts saat tiba di posisi
 -- =========================================================================
 
-local set_id = (setthreadidentity or setidentity or function(_) end) :: any
+local set_id = (if type(setthreadidentity) == "function" then setthreadidentity elseif type(setidentity) == "function" then setidentity else function(_) end) :: any
 local function elevate()
     pcall(set_id, 7)
 end
 elevate()
 
-local genv = getgenv() :: any
+local genv: any = if type(getgenv) == "function" then getgenv() else _G
 if genv.AutoRejoin_Cleanup then
     pcall(genv.AutoRejoin_Cleanup)
 elseif shared.AutoRejoin_Cleanup then
@@ -5844,23 +5993,38 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local TeleportService = game:GetService("TeleportService")
 local GuiService = game:GetService("GuiService")
-local CoreGui = game:GetService("CoreGui")
-local VirtualUser = game:GetService("VirtualUser")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local okCoreGuiR, CoreGui: any = pcall(function() return game:GetService("CoreGui") end)
+if not okCoreGuiR then CoreGui = nil end
+local okVUR, VirtualUser: any = pcall(function() return game:GetService("VirtualUser") end)
+if not okVUR then VirtualUser = nil end
+local okVIMR, VirtualInputManager: any = pcall(function() return game:GetService("VirtualInputManager") end)
+if not okVIMR then VirtualInputManager = nil end
 local HttpService = game:GetService("HttpService")
 
-local lp = Players.LocalPlayer
+local lp = Players.LocalPlayer or Players:GetPlayers()[1]
 while not lp do
     Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
-    lp = Players.LocalPlayer
+    lp = Players.LocalPlayer or Players:GetPlayers()[1]
 end
-local getconns = (getconnections :: any)
+local getconns = (if type(getconnections) == "function" then getconnections else nil) :: any
 
 local function sendKeySafe(key: Enum.KeyCode, isDown: boolean)
     elevate()
-    pcall(function()
-        VirtualInputManager:SendKeyEvent(isDown, key, false, game)
-    end)
+    if VirtualInputManager then
+        local ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(isDown, key, false, game)
+        end)
+        if ok then return end
+    end
+    local kc = (Enum.KeyCode :: any)[key.Name]
+    local val = kc and kc.Value
+    if val then
+        if isDown and type(keypress) == "function" then
+            pcall(keypress, val)
+        elseif not isDown and type(keyrelease) == "function" then
+            pcall(keyrelease, val)
+        end
+    end
 end
 
 local function safeGetUpvalue(fn: any, index: number): any
@@ -5879,62 +6043,70 @@ local function createDefaultWriter()
 end
 
 local function healByteNet(): boolean
-    local healed = false
-    if getgc then
-        pcall(function()
-            local gcs = getgc(true)
-            if type(gcs) == "table" then
-                for _, t in ipairs(gcs) do
-                    if type(t) == "table" and type(rawget(t, "sendReliable")) == "function" and type(rawget(t, "sendUnreliable")) == "function" and type(rawget(t, "start")) == "function" then
-                        local sr = rawget(t, "sendReliable")
-                        local su = rawget(t, "sendUnreliable")
+    if genv.__GrowbloxByteNetGuarded then return true end
+    local function tryTable(t: any): boolean
+        if type(t) ~= "table" then return false end
+        local sr = rawget(t, "sendReliable")
+        local su = rawget(t, "sendUnreliable")
+        if type(sr) ~= "function" or type(su) ~= "function" or type(rawget(t, "start")) ~= "function" then
+            return false
+        end
+        local ok1, u1 = pcall(debug.getupvalue, sr, 1)
+        if ok1 and (u1 == nil or type(u1) ~= "table" or rawget(u1, "cursor") == nil) then
+            pcall(debug.setupvalue, sr, 1, createDefaultWriter())
+        end
+        local ok2, u2 = pcall(debug.getupvalue, su, 1)
+        if ok2 and (u2 == nil or type(u2) ~= "table" or rawget(u2, "cursor") == nil) then
+            pcall(debug.setupvalue, su, 1, createDefaultWriter())
+        end
+        if not rawget(t, "__pnb_guard_installed") then
+            rawset(t, "__pnb_guard_installed", true)
+            local origSR, origSU = sr, su
+            t.sendReliable = function(a1, a2, a3)
+                local okCall = pcall(origSR, a1, a2, a3)
+                if not okCall then
+                    local okU, curU = pcall(debug.getupvalue, origSR, 1)
+                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
+                        pcall(debug.setupvalue, origSR, 1, createDefaultWriter())
+                    end
+                end
+                return okCall
+            end
+            t.sendUnreliable = function(a1, a2, a3)
+                local okCall = pcall(origSU, a1, a2, a3)
+                if not okCall then
+                    local okU, curU = pcall(debug.getupvalue, origSU, 1)
+                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
+                        pcall(debug.setupvalue, origSU, 1, createDefaultWriter())
+                    end
+                end
+                return okCall
+            end
+        end
+        genv.__GrowbloxByteNetGuarded = true
+        return true
+    end
 
-                        local ok1, u1 = pcall(debug.getupvalue, sr, 1)
-                        if ok1 and (u1 == nil or type(u1) ~= "table" or rawget(u1, "cursor") == nil) then
-                            pcall(debug.setupvalue, sr, 1, createDefaultWriter())
-                            healed = true
-                        end
-
-                        local ok2, u2 = pcall(debug.getupvalue, su, 1)
-                        if ok2 and (u2 == nil or type(u2) ~= "table" or rawget(u2, "cursor") == nil) then
-                            pcall(debug.setupvalue, su, 1, createDefaultWriter())
-                            healed = true
-                        end
-
-                        if not rawget(t, "__pnb_guard_installed") then
-                            rawset(t, "__pnb_guard_installed", true)
-                            local origSR = sr
-                            local origSU = su
-
-                            t.sendReliable = function(a1, a2, a3)
-                                local okCall, _ = pcall(origSR, a1, a2, a3)
-                                if not okCall then
-                                    local okU, curU = pcall(debug.getupvalue, origSR, 1)
-                                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
-                                        pcall(debug.setupvalue, origSR, 1, createDefaultWriter())
-                                    end
-                                end
-                                return okCall
-                            end
-
-                            t.sendUnreliable = function(a1, a2, a3)
-                                local okCall, _ = pcall(origSU, a1, a2, a3)
-                                if not okCall then
-                                    local okU, curU = pcall(debug.getupvalue, origSU, 1)
-                                    if not okU or curU == nil or type(curU) ~= "table" or rawget(curU, "cursor") == nil then
-                                        pcall(debug.setupvalue, origSU, 1, createDefaultWriter())
-                                    end
-                                end
-                                return okCall
-                            end
-                        end
-                        break
+    if type(filtergc) == "function" then
+        local okF, foundT = pcall(filtergc :: any, "table", { Keys = { "sendReliable", "sendUnreliable", "start" } }, true)
+        if okF and tryTable(foundT) then return true end
+    end
+    if getconns and RunService then
+        local okH, hConns = pcall(getconns, RunService.Heartbeat)
+        if okH and hConns then
+            for _, c in ipairs(hConns) do
+                local fn = c.Function
+                if type(fn) == "function" and (islclosure == nil or islclosure(fn)) then
+                    local okI, info = pcall(debug.getinfo, fn)
+                    local nups = (okI and info and info.nups) or 0
+                    for i = 1, nups do
+                        if tryTable(safeGetUpvalue(fn, i)) then return true end
                     end
                 end
             end
-        end)
+        end
     end
-    return healed
+    return false
 end
 
 healByteNet()
@@ -6070,14 +6242,16 @@ pcall(function()
         player.Idled:Connect(function()
             elevate()
             disableRobloxIdled()
-            pcall(function()
-                VirtualUser:CaptureController()
-                local cam = workspace.CurrentCamera
-                local cf = cam and cam.CFrame or CFrame.new()
-                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-                task.wait(0.04)
-                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-            end)
+            if VirtualUser then
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    local cam = workspace.CurrentCamera
+                    local cf = cam and cam.CFrame or CFrame.new()
+                    VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                    task.wait(0.04)
+                    VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+                end)
+            end
         end)
     end
 end)
@@ -6089,21 +6263,25 @@ state.afkThread = task.spawn(function()
         if state.antiAFK then
             elevate()
             disableRobloxIdled()
-            pcall(function()
-                VirtualUser:CaptureController()
-                local cam = workspace.CurrentCamera
-                local cf = cam and cam.CFrame or CFrame.new()
-                VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-                task.wait(0.03)
-                VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-            end)
-            pcall(function()
-                VirtualInputManager:SendMouseMoveEvent(0, 0, game)
-            end)
-            -- Micro-twitch hanya saat bot sedang idle / tidak rejoining
+            if VirtualUser then
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    local cam = workspace.CurrentCamera
+                    local cf = cam and cam.CFrame or CFrame.new()
+                    VirtualUser:Button2Down(Vector2.new(0, 0), cf)
+                    task.wait(0.03)
+                    VirtualUser:Button2Up(Vector2.new(0, 0), cf)
+                end)
+            end
+            if VirtualInputManager then
+                pcall(function()
+                    VirtualInputManager:SendMouseMoveEvent(0, 0, game)
+                end)
+            end
+            -- Micro-twitch hanya jika diaktifkan manual (keepAliveTwitch == true) agar posisi tetap diam di tengah
             if not state.isRejoining and not state.isWalking then
                 local pnbState = genv.PnB_State
-                if not pnbState or (not pnbState.autoPnB and not pnbState.isRelocating) then
+                if pnbState and pnbState.keepAliveTwitch == true and not pnbState.autoPnB and not pnbState.isRelocating then
                     pcall(function()
                         sendKeySafe(Enum.KeyCode.D, true)
                         task.wait(0.02)
@@ -6127,7 +6305,7 @@ local function setupRobloxErrorPromptWatchdog()
     local teleporting = false
     pcall(function()
         local function isRealDisconnect(): boolean
-            local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
+            local promptGui = CoreGui and CoreGui:FindFirstChild("RobloxPromptGui")
             local overlay = promptGui and promptGui:FindFirstChild("promptOverlay")
             if overlay and overlay:FindFirstChild("ErrorPrompt") then
                 return true
@@ -6181,7 +6359,7 @@ local function setupRobloxErrorPromptWatchdog()
         end
 
         -- Pantau CoreGui promptOverlay
-        local promptGui = CoreGui:FindFirstChild("RobloxPromptGui")
+        local promptGui = CoreGui and CoreGui:FindFirstChild("RobloxPromptGui")
         if promptGui then
             local overlay = promptGui:FindFirstChild("promptOverlay")
             if overlay then
@@ -6219,7 +6397,6 @@ pcall(setupRobloxErrorPromptWatchdog)
 local World: any = nil
 local App: any = nil
 local MenuUI: any = nil
-local lastGcScan = 0
 
 local function resolveMenuUI(): any
     if App and type(App) == "table" and type(App.menuUI) == "table" then
@@ -6296,8 +6473,8 @@ local function findWorldFromAnySource(): any
             return World
         end
     end
-    if getconnections and RunService then
-        local ok, rConns = pcall(getconnections, RunService.RenderStepped)
+    if getconns and RunService then
+        local ok, rConns = pcall(getconns, RunService.RenderStepped)
         if ok and rConns then
             for _, c in ipairs(rConns) do
                 local fn = c.Function
@@ -6311,19 +6488,6 @@ local function findWorldFromAnySource(): any
                             return World
                         end
                     end
-                end
-            end
-        end
-    end
-    -- Fallback paling akhir (di-throttle agar tidak pernah lag)
-    if getgc and (os.clock() - lastGcScan) >= 15 then
-        lastGcScan = os.clock()
-        local ok, gcList = pcall(getgc :: any, true)
-        if ok and type(gcList) == "table" then
-            for _, v in ipairs(gcList) do
-                if type(v) == "table" and rawget(v, "goTo") and rawget(v, "touchBlocks") then
-                    World = v
-                    return World
                 end
             end
         end
@@ -6811,16 +6975,35 @@ local function walkToTile(targetX: number, targetY: number?, timeoutSec: number?
     sendKeySafe(Enum.KeyCode.A, false)
     sendKeySafe(Enum.KeyCode.D, false)
     sendKeySafe(Enum.KeyCode.W, false)
-    -- penyelarasan halus ke tengah tile (tap pendek, tunggu diam)
-    for _ = 1, 4 do
+    -- Tunggu momentum berhenti lalu selaraskan halus ke tengah tile (targetX + 0.50)
+    local function waitRejoinSettled(maxW: number)
+        local tEndS = os.clock() + maxW
+        local lastX = getLivePos()
+        local stable = 0
+        task.wait(0.03)
+        while os.clock() < tEndS do
+            local curX = getLivePos()
+            if math.abs(curX - lastX) < 0.008 then
+                stable += 1
+                if stable >= 2 then return end
+            else
+                stable = 0
+            end
+            lastX = curX
+            task.wait(0.03)
+        end
+    end
+    waitRejoinSettled(0.25)
+    for _ = 1, 7 do
         local px = getLivePos()
         local diff = (targetX + 0.5) - px
-        if math.abs(diff) <= 0.18 then break end
+        if math.abs(diff) <= 0.08 then break end
         local key = (diff > 0) and Enum.KeyCode.D or Enum.KeyCode.A
         sendKeySafe(key, true)
-        task.wait(math.abs(diff) > 0.4 and 0.04 or 0.018)
+        local hold = if math.abs(diff) > 0.28 then 0.036 elseif math.abs(diff) > 0.14 then 0.020 else 0.012
+        task.wait(hold)
         sendKeySafe(key, false)
-        task.wait(0.12)
+        waitRejoinSettled(0.14)
     end
     state.isWalking = false
     return arrived
@@ -6872,13 +7055,13 @@ end
 
 local function findAutoCollectStartButton(): TextButton?
     local roots: { Instance } = {}
-    local pGui = lp:FindFirstChild("PlayerGui")
-    if pGui then table.insert(roots, pGui) end
-    table.insert(roots, CoreGui)
     if type(gethui) == "function" then
         local okH, hg = pcall(gethui)
         if okH and hg then table.insert(roots, hg) end
     end
+    local pGui = lp:FindFirstChild("PlayerGui")
+    if pGui then table.insert(roots, pGui) end
+    if CoreGui then table.insert(roots, CoreGui) end
 
     for _, root in ipairs(roots) do
         local acGui = root:FindFirstChild("AutoCollectGUI")
@@ -7200,10 +7383,20 @@ if sg then
     }
     local main = page
 
-    local content = Instance.new("Frame", main)
-    content.Size = UDim2.new(1, -20, 1, -16)
-    content.Position = UDim2.fromOffset(10, 8)
+    local content = Instance.new("ScrollingFrame", main)
+    content.Size = UDim2.new(1, -16, 1, -14)
+    content.Position = UDim2.fromOffset(8, 7)
     content.BackgroundTransparency = 1
+    content.BorderSizePixel = 0
+    content.ScrollBarThickness = 3
+    content.ScrollBarImageColor3 = T.accent
+    content.CanvasSize = UDim2.new()
+    content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+
+    local contentPad = Instance.new("UIPadding", content)
+    contentPad.PaddingLeft = UDim.new(0, 2)
+    contentPad.PaddingRight = UDim.new(0, 4)
+    contentPad.PaddingBottom = UDim.new(0, 12)
 
     local list = Instance.new("UIListLayout", content)
     list.Padding = UDim.new(0, 6)
@@ -7581,7 +7774,7 @@ Hub.define("Config", {order = 3, icon = "💾", label = "Config", sub = "Simpan 
         p.Parent = body
     end
     local ord = 0
-    local function nextOrd(): number ord += 1 return ord end
+    local function nextOrd(): number ord += 1; return ord end
 
     mk("TextLabel", body, {Size = UDim2.new(1, 0, 0, 20), Text = "💾  Konfigurasi", Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrd()})
     mk("TextLabel", body, {
@@ -7751,7 +7944,7 @@ Hub.define("Config", {order = 3, icon = "💾", label = "Config", sub = "Simpan 
         end
         local data, saved = Hub.cfg.collect(Hub.cfg.load(name))
         local hasAny = false
-        for _ in pairs(data.modules) do hasAny = true break end
+        for _ in pairs(data.modules) do hasAny = true; break end
         if not hasAny then
             Hub.toast("⚠ Buka tab PnB dulu sebelum menyimpan")
             return
@@ -7782,16 +7975,41 @@ end})
 -- =========================================================================
 -- 🖥️ HUB UI (sidebar tab kiri + konten kanan, tema biru gelap)
 -- =========================================================================
+local function destroyStaleHubGuis()
+    local containers: { Instance } = {}
+    if type(gethui) == "function" then
+        local okH, hg = pcall(gethui)
+        if okH and typeof(hg) == "Instance" then table.insert(containers, hg) end
+    end
+    local pGui = lp and lp:FindFirstChild("PlayerGui")
+    if pGui then table.insert(containers, pGui) end
+    for _, c in ipairs(containers) do
+        local old = c:FindFirstChild("GrowbloxHub")
+        if old then pcall(function() old:Destroy() end) end
+    end
+end
+destroyStaleHubGuis()
+
 local gui = Instance.new("ScreenGui")
 gui.Name = "GrowbloxHub"
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.DisplayOrder = 100
-pcall(function() gui.Parent = (gethui and gethui()) or CoreGui end)
+if type(gethui) == "function" then
+    local okH, hg = pcall(gethui)
+    if okH and typeof(hg) == "Instance" then
+        pcall(function() gui.Parent = hg end)
+    end
+end
 if not gui.Parent then gui.Parent = lp:WaitForChild("PlayerGui") end
 Hub.gui = gui
 
-local WIN_W, WIN_H, SIDE_W, HEAD_H = 560, 480, 138, 42
+local cam0 = workspace.CurrentCamera
+local vp0 = cam0 and cam0.ViewportSize or Vector2.new(1280, 720)
+local WIN_W = math.min(560, math.max(340, vp0.X - 24))
+local WIN_H = math.min(480, math.max(260, vp0.Y - 24))
+local SIDE_W = if WIN_W < 450 then 112 else 138
+local HEAD_H = 42
 local win = mk("Frame", gui, {
     Name = "Window", Size = UDim2.fromOffset(WIN_W, WIN_H),
     Position = UDim2.new(0.5, -WIN_W / 2, 0.5, -WIN_H / 2),
@@ -7808,7 +8026,8 @@ mk("TextLabel", header, {Size = UDim2.fromOffset(26, HEAD_H), Position = UDim2.f
 mk("TextLabel", header, {Size = UDim2.fromOffset(170, 20), Position = UDim2.fromOffset(40, 5), Text = "GROWBLOX HUB", Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left})
 mk("TextLabel", header, {Size = UDim2.fromOffset(170, 14), Position = UDim2.fromOffset(40, 23), Text = "PnB  •  Rejoin  •  Config", TextColor3 = C.sub, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Left})
 
-local chip = mk("Frame", header, {Size = UDim2.fromOffset(116, 22), Position = UDim2.new(1, -190, 0, 10), BackgroundColor3 = C.card}, 11)
+local chipW = if WIN_W < 450 then 84 else 116
+local chip = mk("Frame", header, {Size = UDim2.fromOffset(chipW, 22), Position = UDim2.new(1, -(chipW + 74), 0, 10), BackgroundColor3 = C.card}, 11)
 stroke(chip, C.line, 1)
 local chipDot = mk("Frame", chip, {Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(9, 7), BackgroundColor3 = C.sub}, 4)
 local chipText = mk("TextLabel", chip, {Size = UDim2.new(1, -26, 1, 0), Position = UDim2.fromOffset(23, 0), Text = "Idle", TextColor3 = C.sub, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd})
@@ -7989,9 +8208,11 @@ table.insert(Hub.conns, UIS.InputChanged:Connect(function(i)
         local d = i.Position - rStart
         local cam = workspace.CurrentCamera
         local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        local minW = math.min(480, math.max(340, vp.X - 24))
+        local minH = math.min(380, math.max(260, vp.Y - 24))
         win.Size = UDim2.fromOffset(
-            math.clamp(rSize.X + d.X, 480, math.max(480, vp.X - 20)),
-            math.clamp(rSize.Y + d.Y, 380, math.max(380, vp.Y - 20)))
+            math.clamp(rSize.X + d.X, minW, math.max(minW, vp.X - 20)),
+            math.clamp(rSize.Y + d.Y, minH, math.max(minH, vp.Y - 20)))
     end
 end))
 table.insert(Hub.conns, UIS.InputEnded:Connect(function(i)
