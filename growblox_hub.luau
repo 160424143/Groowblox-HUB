@@ -4680,7 +4680,7 @@ local applyModePreset: any = nil
 local refreshMatrixUI: any = nil
 local updateClaimButton: any = nil
 
-do
+;(function()
     local UIS = game:GetService("UserInputService")
     local T = {
         bg = Color3.fromRGB(8, 13, 27), card = Color3.fromRGB(18, 30, 58), btn = Color3.fromRGB(27, 44, 82),
@@ -5630,7 +5630,7 @@ do
             task.wait(0.5)
         end
     end)
-end
+end)()
 
 -- Action helpers untuk testing dan integrasi programmatic
 genv.PnB_Actions = {
