@@ -3092,6 +3092,7 @@ end
 
 local function collectDropSync(u13: any): boolean
     if not u13 or type(u13.uid) ~= "number" or (u13.n or 0) <= 0 or u13.taken or u13.pending or u13.display then return false end
+    if not World then return false end -- masih di lobby / World belum ter-bind
     local now = os.clock()
     healDropState(u13, now, true)
     if u13.taking then return false end
@@ -3894,7 +3895,20 @@ function state.dropAllSeeds()
     state.isRelocating = true
     if updateStatusLabel then updateStatusLabel(string.format("🌱 Stok habis, simpan seed ke (%d,%d)...", sPos.x, sPos.y)) end
 
-    if walkToTile(sPos.x, sPos.y, 8.0) then
+    -- walkToTile bisa return false walau karakter sudah sampai (meleset sedikit),
+    -- jadi yang dicek jarak ke Display Box, bukan presisi posisi.
+    local function nearBox(): boolean
+        local px, py = PnB_getPX(), PnB_getPY()
+        if not px or not py then return true end
+        return math.abs(px - (sPos.x + 0.5)) <= 1.5 and math.abs(math.floor(py) - sPos.y) <= 1
+    end
+    for _ = 1, 2 do
+        if walkToTile(sPos.x, sPos.y, 8.0) or nearBox() or not state.autoPnB then break end
+    end
+
+    if not World then World = findWorldFromAnySource() end
+
+    if state.autoPnB and nearBox() then
         task.wait(0.20)
         for _, id in ipairs(seeds) do
             local attempts = 0
@@ -3911,7 +3925,8 @@ function state.dropAllSeeds()
             end
         end
     else
-        print("[PnB Drop] Gagal jalan ke Display Box, seed tetap di backpack.")
+        print(string.format("[PnB Drop] Belum dekat Display Box (%d,%d). Posisi: %.2f, %.2f",
+            sPos.x, sPos.y, PnB_getPX() or -1, PnB_getPY() or -1))
     end
 
     local left = 0
