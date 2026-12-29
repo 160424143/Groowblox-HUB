@@ -3846,7 +3846,7 @@ local function performDrop(id: number, count: number, targetX: number, targetY: 
     return false
 end
 
--- 🌱 Saat stok block habis: taruh SEMUA seed di backpack ke Display Box (Pos Drop Seed)
+-- 🌱 Saat stok block habis: taruh seed dari block yang di-PnB ke Display Box (Pos Drop Seed)
 -- Disimpan di `state` (bukan local baru) supaya tidak menambah jatah local/upvalue Luau.
 function state.dropAllSeeds()
     local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
@@ -3863,19 +3863,22 @@ function state.dropAllSeeds()
     end
     if not state.autoPnB then return end -- user menekan stop / staff masuk
 
+    -- Hanya seed milik block yang di-PnB (block aktif + daftar multi-block)
+    local wanted: {[number]: boolean} = {}
+    local activeSeed = state.targetSeedId or (state.selectedBlockId and findMatchingSeedId(state.selectedBlockId))
+    if activeSeed then wanted[activeSeed] = true end
+    for _, b in ipairs(state.selectedBlocks or {}) do
+        if b.id ~= state.selectedBlockId then
+            local id = findMatchingSeedId(b.id)
+            if id then wanted[id] = true end
+        end
+    end
+
     local function listSeeds(): {number}
-        local bp = refreshBackpackReference(true)
-        local ids, seen = {}, {}
-        if bp and bp.slots then
-            for _, slot in pairs(bp.slots) do
-                local id = slot.id or slot[1]
-                local item = id and ItemDB and ItemDB[id]
-                if item and not seen[id] and PnB_getItemCount(id) > 0
-                    and (item.seed or item.kind == "seed" or string.find(string.lower(item.name or ""), "seed")) then
-                    seen[id] = true
-                    table.insert(ids, id)
-                end
-            end
+        refreshBackpackReference(true)
+        local ids = {}
+        for id in pairs(wanted) do
+            if PnB_getItemCount(id) > 0 then table.insert(ids, id) end
         end
         return ids
     end
