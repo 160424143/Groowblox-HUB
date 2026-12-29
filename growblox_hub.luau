@@ -3845,6 +3845,88 @@ local function performDrop(id: number, count: number, targetX: number, targetY: 
     return false
 end
 
+-- 🌱 Saat stok block habis: taruh SEMUA seed di backpack ke Display Box (Pos Drop Seed)
+-- Disimpan di `state` (bukan local baru) supaya tidak menambah jatah local/upvalue Luau.
+function state.dropAllSeeds()
+    local sPos = state.seedDropPos or (genv.AutoBreakCustom and genv.AutoBreakCustom.SeedDropPos)
+    if not sPos then
+        print("[PnB Drop] Pos Drop Seed belum diset, seed tetap di backpack.")
+        return
+    end
+
+    -- Ambil dulu sisa drop di lantai dari block terakhir
+    local graceEnd = os.clock() + 1.5
+    while os.clock() < graceEnd and state.autoPnB do
+        if state.autoClaim then vacuumNearbyDrops() end
+        task.wait(0.10)
+    end
+    if not state.autoPnB then return end -- user menekan stop / staff masuk
+
+    local function listSeeds(): {number}
+        local bp = refreshBackpackReference(true)
+        local ids, seen = {}, {}
+        if bp and bp.slots then
+            for _, slot in pairs(bp.slots) do
+                local id = slot.id or slot[1]
+                local item = id and ItemDB and ItemDB[id]
+                if item and not seen[id] and PnB_getItemCount(id) > 0
+                    and (item.seed or item.kind == "seed" or string.find(string.lower(item.name or ""), "seed")) then
+                    seen[id] = true
+                    table.insert(ids, id)
+                end
+            end
+        end
+        return ids
+    end
+
+    local seeds = listSeeds()
+    if #seeds == 0 then return end
+
+    -- Matikan Auto Claim supaya seed tidak terhisap kembali
+    local prevAutoClaim = state.autoClaim
+    state.autoClaim = false
+    if updateClaimButton then updateClaimButton() end
+    if state.claimThread then
+        task.cancel(state.claimThread)
+        state.claimThread = nil
+    end
+
+    state.isRelocating = true
+    if updateStatusLabel then updateStatusLabel(string.format("🌱 Stok habis, simpan seed ke (%d,%d)...", sPos.x, sPos.y)) end
+
+    if walkToTile(sPos.x, sPos.y, 8.0) then
+        task.wait(0.20)
+        for _, id in ipairs(seeds) do
+            local attempts = 0
+            while attempts < 5 and state.autoPnB do
+                local before = PnB_getItemCount(id)
+                if before <= 0 then break end
+                performDrop(id, math.min(before, 200), sPos.x, sPos.y)
+                task.wait(0.40)
+                attempts += 1
+                if PnB_getItemCount(id) >= before then
+                    print(string.format("[PnB Drop] Seed id=%d tidak bisa masuk (Display Box penuh?).", id))
+                    break
+                end
+            end
+        end
+    else
+        print("[PnB Drop] Gagal jalan ke Display Box, seed tetap di backpack.")
+    end
+
+    local left = 0
+    for _, id in ipairs(listSeeds()) do left += PnB_getItemCount(id) end
+    print(string.format("[PnB Drop] Selesai simpan seed. Sisa seed di backpack: %d", left))
+
+    state.isRelocating = false
+    isScanningDrops = false
+    if prevAutoClaim then
+        state.autoClaim = true
+        if updateClaimButton then updateClaimButton() end
+        startClaimWorker()
+    end
+end
+
 local function startPnBWorker()
     Hub.beforeStart("PnB") -- hentikan modul lain yang sedang jalan
     applyBlockTilePolicy()
@@ -4152,6 +4234,7 @@ local function startPnBWorker()
                     sId = state.targetSeedId or sId
                 end
                 if stock <= 0 then
+                    state.dropAllSeeds()
                     state.autoPnB = false
                     if updatePnBButton then updatePnBButton() end
                     if updateStatusLabel then updateStatusLabel("📦 Stok di Pos Stok habis!") end
@@ -4161,6 +4244,7 @@ local function startPnBWorker()
             end
 
             if stock <= 0 then
+                state.dropAllSeeds()
                 if updateStatusLabel then updateStatusLabel("Block habis di backpack!") end
                 print("[PnB] Block habis di backpack!")
                 state.autoPnB = false
