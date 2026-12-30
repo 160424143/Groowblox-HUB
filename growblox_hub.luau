@@ -33,16 +33,16 @@ end
 
 -- 🎨 Palet biru gelap
 local C = {
-    bg = Color3.fromRGB(8, 13, 27),
-    side = Color3.fromRGB(11, 18, 37),
-    panel = Color3.fromRGB(13, 22, 44),
-    card = Color3.fromRGB(18, 30, 58),
-    btn = Color3.fromRGB(27, 44, 82),
-    btnHover = Color3.fromRGB(38, 62, 112),
-    line = Color3.fromRGB(34, 54, 96),
-    text = Color3.fromRGB(226, 234, 248),
-    sub = Color3.fromRGB(138, 154, 186),
-    accent = Color3.fromRGB(59, 130, 246),
+    bg = Color3.fromRGB(15, 17, 22),
+    side = Color3.fromRGB(20, 23, 30),
+    panel = Color3.fromRGB(18, 20, 27),
+    card = Color3.fromRGB(26, 30, 39),
+    btn = Color3.fromRGB(38, 43, 55),
+    btnHover = Color3.fromRGB(52, 59, 75),
+    line = Color3.fromRGB(46, 52, 66),
+    text = Color3.fromRGB(236, 239, 244),
+    sub = Color3.fromRGB(146, 154, 170),
+    accent = Color3.fromRGB(99, 102, 241),
     green = Color3.fromRGB(34, 197, 94),
     red = Color3.fromRGB(239, 68, 68),
     amber = Color3.fromRGB(245, 158, 11),
@@ -85,12 +85,12 @@ end
 
 -- 🎨 Recolor modul lama (Plant / Harvest) ke tema biru gelap
 local TIERS = {
-    {0.10, Color3.fromRGB(9, 14, 28)},
-    {0.14, Color3.fromRGB(12, 20, 40)},
-    {0.19, Color3.fromRGB(16, 27, 52)},
-    {0.23, Color3.fromRGB(22, 36, 68)},
-    {0.28, Color3.fromRGB(28, 45, 84)},
-    {0.45, Color3.fromRGB(36, 58, 104)},
+    {0.10, Color3.fromRGB(15, 17, 22)},
+    {0.14, Color3.fromRGB(20, 23, 30)},
+    {0.19, Color3.fromRGB(26, 30, 39)},
+    {0.23, Color3.fromRGB(31, 36, 47)},
+    {0.28, Color3.fromRGB(38, 43, 55)},
+    {0.45, Color3.fromRGB(52, 59, 75)},
 }
 local function mapBg(c: Color3): Color3
     local _, s, v = c:ToHSV()
@@ -2327,7 +2327,8 @@ local state = {
     selectedBlockId = nil :: number?,
     selectedBlockName = nil :: string?,
     autoPnB = false,
-    autoClaim = true, -- 💎 Auto Claim SELALU aktif (tidak ada toggle)
+    autoClaim = true, -- status runtime worker (dijeda sementara saat drop seed)
+    autoCollect = true, -- pilihan user lewat tombol (default nyala)
     direction = "Kanan",
     mode = "Custom (1-Blok)",
     -- Default tile terpilih: baris Tengah + Bawah (Kiri, Badan/Tengah, Kanan); baris Atas tidak dipilih
@@ -2939,29 +2940,9 @@ local function syncActiveIntoList()
     end
 end
 
--- 🧩 Kebijakan tile otomatis berdasarkan jenis block yang di-break:
---   Background  -> 6 tile tetap (termasuk "0,0" = baris 3 kolom 2 / Kaki)
---   Solid block -> tile "0,0" tidak dinyalakan (tidak bisa menaruh solid di tile kaki sendiri)
--- Hanya menyentuh layout default (5 tile lain masih menyala) supaya preset/atur manual tidak rusak.
-local TILE_DEFAULT5 = {"-1,-1", "0,-1", "1,-1", "-1,0", "1,0"}
-local function applyBlockTilePolicy()
-    if state.mode ~= "Custom (1-Blok)" or not state.selectedBlockId then return end
-    local t = state.customTiles
-    for _, k in ipairs(TILE_DEFAULT5) do
-        if not t[k] then return end
-    end
-    if not ItemDB and ensureItemDB then pcall(ensureItemDB) end
-    local meta = ItemDB and ItemDB[state.selectedBlockId]
-    local isBg = type(meta) == "table" and meta.background == true
-    if isBg then t["0,0"] = true else t["0,0"] = nil end
-    local mr = (state :: any).matrixRefresh
-    if mr then pcall(mr) end
-end
-
 local function setActiveBlock(id: number?, name: string?)
     state.selectedBlockId = id
     state.selectedBlockName = name
-    applyBlockTilePolicy()
     local matchSeed = id and findMatchingSeedId(id) or nil
     state.targetSeedId = matchSeed
     if genv.AutoBreakCustom then genv.AutoBreakCustom.TargetSeedID = matchSeed and tostring(matchSeed) or nil end
@@ -3270,7 +3251,7 @@ local function collectDropSync(u13: any): boolean
 end
 
 local function vacuumNearbyDrops()
-    if not state.autoClaim then return end
+    if not state.autoClaim or not state.autoCollect then return end
     local now = os.clock()
     -- Perlindungan terhadap thread deadlock: reset jika scan berjalan > 0.30s
     if isScanningDrops and (now - lastScanTime) < 0.30 then return end
@@ -3337,7 +3318,7 @@ local function vacuumNearbyDrops()
             end
             local dispatched = 0
             for _, entry in ipairs(targets) do
-                if not state.autoClaim or dispatched >= slotsAvailable then break end
+                if not state.autoClaim or not state.autoCollect or dispatched >= slotsAvailable then break end
                 if collectDropSync(entry.drop) then
                     dispatched = dispatched + 1
                 end
@@ -3374,7 +3355,7 @@ end
 -- 🛡️ Tunggu paralel sejenak KHUSUS jika ada drop yang masih berada di dalam tile solid/hard
 -- agar block keras berikutnya tidak menimpa drop sebelum server selesai memproses takeDrop.
 local function waitBrokenTilesDropsCleared(tiles: {{x: number, y: number}}, blockId: number?)
-    if not state.autoClaim then return end
+    if not state.autoClaim or not state.autoCollect then return end
     healWorldDrops(nil, true)
     vacuumNearbyDrops()
 
@@ -3428,7 +3409,7 @@ local function waitBrokenTilesDropsCleared(tiles: {{x: number, y: number}}, bloc
 
     local deadline = os.clock() + 1.35
     local idleSince: number? = nil
-    while state.autoPnB and state.autoClaim and os.clock() < deadline do
+    while state.autoPnB and state.autoClaim and state.autoCollect and os.clock() < deadline do
         vacuumNearbyDrops()
         local rem, inFlight = countPendingTileDrops()
         if rem == 0 then return end
@@ -3947,7 +3928,6 @@ end
 
 local function startPnBWorker()
     Hub.beforeStart("PnB") -- hentikan modul lain yang sedang jalan
-    applyBlockTilePolicy()
     if state.pnbThread then
         task.cancel(state.pnbThread)
         state.pnbThread = nil
@@ -4785,17 +4765,17 @@ local updateClaimButton: any = nil
 ;(function()
     local UIS = game:GetService("UserInputService")
     local T = {
-        bg = Color3.fromRGB(8, 13, 27), card = Color3.fromRGB(18, 30, 58), btn = Color3.fromRGB(27, 44, 82),
-        line = Color3.fromRGB(34, 54, 96), text = Color3.fromRGB(226, 234, 248), sub = Color3.fromRGB(138, 154, 186),
-        accent = Color3.fromRGB(59, 130, 246), blue = Color3.fromRGB(59, 130, 246), red = Color3.fromRGB(239, 68, 68),
+        bg = Color3.fromRGB(15, 17, 22), card = Color3.fromRGB(26, 30, 39), btn = Color3.fromRGB(38, 43, 55),
+        line = Color3.fromRGB(46, 52, 66), text = Color3.fromRGB(236, 239, 244), sub = Color3.fromRGB(146, 154, 170),
+        accent = Color3.fromRGB(99, 102, 241), blue = Color3.fromRGB(99, 102, 241), red = Color3.fromRGB(239, 68, 68),
         white = Color3.fromRGB(255, 255, 255),
     }
     local DEF: any = {
         Frame = {BorderSizePixel = 0, BackgroundColor3 = T.card},
         ScrollingFrame = {BorderSizePixel = 0, BackgroundTransparency = 1},
-        TextLabel = {BackgroundTransparency = 1, TextColor3 = T.sub, Font = Enum.Font.Gotham, TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left},
-        TextButton = {BorderSizePixel = 0, BackgroundColor3 = T.btn, TextColor3 = T.text, Font = Enum.Font.GothamBold, TextSize = 11},
-        TextBox = {BorderSizePixel = 0, BackgroundColor3 = T.btn, TextColor3 = T.text, PlaceholderColor3 = T.sub, Font = Enum.Font.GothamMedium, TextSize = 10},
+        TextLabel = {BackgroundTransparency = 1, TextColor3 = T.sub, Font = Enum.Font.GothamMedium, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left},
+        TextButton = {BorderSizePixel = 0, BackgroundColor3 = T.btn, TextColor3 = T.text, Font = Enum.Font.GothamBold, TextSize = 12},
+        TextBox = {BorderSizePixel = 0, BackgroundColor3 = T.btn, TextColor3 = T.text, PlaceholderColor3 = T.sub, Font = Enum.Font.GothamMedium, TextSize = 11},
     }
 
     -- urutan pembuatan = urutan tampil (LayoutOrder otomatis)
@@ -4841,14 +4821,14 @@ local updateClaimButton: any = nil
         local l = Instance.new("UIListLayout")
         l.FillDirection = Enum.FillDirection.Horizontal
         l.SortOrder = Enum.SortOrder.LayoutOrder
-        l.Padding = UDim.new(0, 4)
+        l.Padding = UDim.new(0, 6)
         l.Parent = f
         local n, i = #ws, 0
         return function(cls: string, props: any?, rad: number?): any
             i += 1
             local p: any = props or {}
-            p.Size = UDim2.new(ws[i], -4 * (n - 1) * ws[i], 1, 0)
-            return mk(cls, f, p, rad or 6)
+            p.Size = UDim2.new(ws[i], -6 * (n - 1) * ws[i], 1, 0)
+            return mk(cls, f, p, rad or 7)
         end
     end
     local function track(c: any) table.insert(state.connections, c) end
@@ -4932,7 +4912,7 @@ local updateClaimButton: any = nil
         AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
     })
     do
-        vlist(scrollFrame, 6)
+        vlist(scrollFrame, 8)
         local p = Instance.new("UIPadding")
         p.PaddingTop, p.PaddingBottom = UDim.new(0, 6), UDim.new(0, 12)
         p.PaddingLeft, p.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
@@ -4941,8 +4921,11 @@ local updateClaimButton: any = nil
     local function card(): any
         local c = mk("Frame", scrollFrame, {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y}, 8)
         stroke(c)
-        vlist(c, 4, 6)
+        vlist(c, 6, 8)
         return c
+    end
+    local function section(title: string)
+        mk("TextLabel", scrollFrame, {Size = UDim2.new(1, 0, 0, 18), Text = title, Font = Enum.Font.GothamBold, TextSize = 10, TextYAlignment = Enum.TextYAlignment.Bottom})
     end
 
     -- ---------- pilih item ----------
@@ -5002,7 +4985,6 @@ local updateClaimButton: any = nil
                         state.selectedBlockId = bId
                         local it = ItemDB and ItemDB[bId]
                         state.selectedBlockName = it and it.name or ("Item " .. bId)
-                        applyBlockTilePolicy()
                         local matchSeed = findMatchingSeedId(bId)
                         state.targetSeedId = matchSeed
                         if genv.AutoBreakCustom then genv.AutoBreakCustom.TargetSeedID = matchSeed and tostring(matchSeed) or nil end
@@ -5348,12 +5330,13 @@ local updateClaimButton: any = nil
             end
         end)
     end
+    section("BLOCK")
     buildItemPickerSection()
 
 
     -- ---------- START & CLAIM (satu baris) ----------
     local function buildControlButtonsSection()
-        local cell = row(scrollFrame, 32, {1})
+        local cell = row(scrollFrame, 36, {1})
         local pnbBtn = cell("TextButton", {Name = "AutoPnBButton", Text = "▶ START PnB", TextSize = 12}, 8)
     
         updatePnBButton = function()
@@ -5368,7 +5351,20 @@ local updateClaimButton: any = nil
                 pillRestoreBtn.Text = state.autoPnB and "🧱 PnB [RUN] ↗" or "🧱 PnB [IDLE] ↗"
             end
         end
-        updateClaimButton = function() end -- Auto Claim selalu aktif, tidak ada tombol
+        local collectCell = row(scrollFrame, 36, {1})
+        local collectBtn = collectCell("TextButton", {Name = "AutoCollectButton", Text = "", TextSize = 12}, 8)
+        local function refreshCollect()
+            collectBtn.Text = state.autoCollect and "💎 Auto Collect: ON" or "💎 Auto Collect: OFF"
+            collectBtn.BackgroundColor3 = state.autoCollect and Color3.fromRGB(34, 197, 94) or T.btn
+            collectBtn.TextColor3 = state.autoCollect and T.white or T.text
+        end
+        (state :: any).refreshCollect = refreshCollect
+        collectBtn.Activated:Connect(function()
+            state.autoCollect = not state.autoCollect
+            refreshCollect()
+        end)
+        refreshCollect()
+        updateClaimButton = function() end
     
         local function togglePnB()
             elevate()
@@ -5424,6 +5420,7 @@ local updateClaimButton: any = nil
         pillToggleBtn.MouseButton1Click:Connect(togglePnB)
     
     end
+    section("KONTROL")
     buildControlButtonsSection()
 
 
@@ -5437,7 +5434,7 @@ local updateClaimButton: any = nil
     
         local posCard = card()
         local function posRow(text: string, col: Color3, pos: any, id: string?)
-            local c = row(posCard, 22, id and {0.32, 0.17, 0.17, 0.34} or {0.40, 0.30, 0.30})
+            local c = row(posCard, 28, id and {0.32, 0.17, 0.17, 0.34} or {0.40, 0.30, 0.30})
             local b = c("TextButton", {Text = text, BackgroundColor3 = col, TextColor3 = T.white, TextSize = 10}, 5)
             local x = c("TextBox", {PlaceholderText = "X", Text = pos and tostring(pos.x) or ""}, 5)
             local y = c("TextBox", {PlaceholderText = "Y", Text = pos and tostring(pos.y) or ""}, 5)
@@ -5453,7 +5450,7 @@ local updateClaimButton: any = nil
         local seedPosLabel = mk("TextLabel", posCard, {Size = UDim2.new(1, 0, 0, 14), TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd})
 
         -- Sisi Pos Stok relatif Pos Berdiri (menentukan arah isi otomatis saat Set Berdiri)
-        local sideCell = row(posCard, 22, {1})
+        local sideCell = row(posCard, 28, {1})
         local sideBtn = sideCell("TextButton", {Text = "", BackgroundColor3 = T.btn, TextColor3 = T.white, TextSize = 10}, 5)
         local function updateSideBtn()
             sideBtn.Text = (state.stockSide == "Kiri")
@@ -5529,6 +5526,7 @@ local updateClaimButton: any = nil
             updateSeedUI()
         end)
     end
+    section("POSISI")
     buildPositionControlsSection()
 
 
@@ -5550,7 +5548,7 @@ local updateClaimButton: any = nil
             end
         end
     
-        local dm = row(scrollFrame, 26, {0.5, 0.5})
+        local dm = row(scrollFrame, 30, {0.5, 0.5})
         dirBtn = dm("TextButton", {Text = dirText(), TextColor3 = T.text, Font = Enum.Font.GothamMedium})
         modeBtn = dm("TextButton", {Text = "Mode: " .. state.mode, TextColor3 = T.text, Font = Enum.Font.GothamMedium})
     
@@ -5620,7 +5618,7 @@ local updateClaimButton: any = nil
         refreshMatrixUI()
     
         -- ---------- PRESET ----------
-        local pc = row(scrollFrame, 24, {0.2, 0.2, 0.2, 0.2, 0.2})
+        local pc = row(scrollFrame, 28, {0.2, 0.2, 0.2, 0.2, 0.2})
         for _, p in ipairs({
             {"Kanan", {"1,0", "1,-1"}, "Kanan"},
             {"Kiri", {"-1,0", "-1,-1"}, "Kiri"},
@@ -5649,14 +5647,15 @@ local updateClaimButton: any = nil
             if refreshMatrixUI then refreshMatrixUI() end
         end
     end
+    section("ARAH & TILE")
     buildDirectionAndMatrixSection()
 
 
     -- ---------- KECEPATAN PUKUL ----------
     local function buildSpeedAndRejoinSection()
         local speedCard = card()
-        local sp1 = row(speedCard, 20, {0.25, 0.25, 0.25, 0.25})
-        local sp2 = row(speedCard, 22, {0.12, 0.76, 0.12})
+        local sp1 = row(speedCard, 26, {0.25, 0.25, 0.25, 0.25})
+        local sp2 = row(speedCard, 28, {0.12, 0.76, 0.12})
         local spMinus = sp2("TextButton", {Text = "−", TextSize = 13}, 5)
         local speedValLabel = sp2("TextLabel", {TextColor3 = Color3.fromRGB(56, 189, 248), Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center}, 0)
         speedValLabel.BackgroundTransparency = 1
@@ -5694,7 +5693,7 @@ local updateClaimButton: any = nil
         rejoinStatusLabel = mk("TextLabel", scrollFrame, {Size = UDim2.new(1, 0, 0, 14), TextSize = 9, TextTruncate = Enum.TextTruncate.AtEnd})
         local function updateRejoinUI()
             rejoinToggleBtn.Text = genv.AutoRejoin_Active and "🔄 Auto Rejoin: dikelola tab Rejoin" or (state.autoRejoinWorld and "🔄 Auto Rejoin & Resume: ON" or "🔄 Auto Rejoin & Resume: OFF")
-            rejoinToggleBtn.BackgroundColor3 = state.autoRejoinWorld and Color3.fromRGB(38, 166, 91) or T.btn
+            rejoinToggleBtn.BackgroundColor3 = state.autoRejoinWorld and Color3.fromRGB(34, 197, 94) or T.btn
             rejoinToggleBtn.TextColor3 = state.autoRejoinWorld and T.white or T.text
             rejoinStatusLabel.Text = string.format("World: %s | warp Door -> Stand", state.savedWorldName or "---")
         end
@@ -5714,6 +5713,7 @@ local updateClaimButton: any = nil
             end
         end)
     end
+    section("KECEPATAN & REJOIN")
     buildSpeedAndRejoinSection()
 
 
@@ -5741,7 +5741,6 @@ genv.PnB_Actions = {
         if meta then
             state.selectedBlockId = id
             state.selectedBlockName = meta.name
-            applyBlockTilePolicy()
             if updatePickButton then updatePickButton() end
             return true
         end
@@ -5922,7 +5921,7 @@ Hub.registerConfig("PnB", function()
     worldNow = worldNow or state.savedWorldName or genv.PnB_SavedWorld
     return {
         direction = state.direction, mode = state.mode, customTiles = tiles,
-        punchDelay = state.punchDelay, autoRejoinWorld = state.autoRejoinWorld, stockSide = state.stockSide,
+        punchDelay = state.punchDelay, autoRejoinWorld = state.autoRejoinWorld, stockSide = state.stockSide, autoCollect = state.autoCollect,
         standPos = state.standPos, stockPos = state.stockPos, seedDropPos = state.seedDropPos,
         targetSeedId = state.targetSeedId, blocks = blocks, activeBlockId = state.selectedBlockId,
         worldName = worldNow,
@@ -5933,6 +5932,7 @@ end, function(t: any)
     if type(t.mode) == "string" then state.mode = t.mode end
     if tonumber(t.punchDelay) then state.punchDelay = math.clamp(tonumber(t.punchDelay) :: number, 0.22, 0.45) end
     if type(t.autoRejoinWorld) == "boolean" and not genv.AutoRejoin_Active then state.autoRejoinWorld = t.autoRejoinWorld end
+    if type(t.autoCollect) == "boolean" then state.autoCollect = t.autoCollect end
     if t.stockSide == "Kiri" or t.stockSide == "Kanan" then state.stockSide = t.stockSide end
     -- world tujuan auto-rejoin (dipakai saat disconnect / script jalan lagi lewat autoexecute)
     if type(t.worldName) == "string" and #t.worldName > 0 then
@@ -5985,6 +5985,7 @@ end, function(t: any)
     if state.refreshSpeed then pcall(state.refreshSpeed) end
     if state.refreshRejoin then pcall(state.refreshRejoin) end
     if state.refreshSide then pcall(state.refreshSide) end
+    if state.refreshCollect then pcall(state.refreshCollect) end
     if updatePosUI then pcall(updatePosUI) end
     if updateSeedUI then pcall(updateSeedUI) end
     if updatePickButton then pcall(updatePickButton) end
@@ -7474,14 +7475,14 @@ local sg: any = {Destroy = function() end}
 
 if sg then
     local T = {
-        bg = Color3.fromRGB(8, 13, 27),
-        card = Color3.fromRGB(18, 30, 58),
-        accent = Color3.fromRGB(59, 130, 246),
+        bg = Color3.fromRGB(15, 17, 22),
+        card = Color3.fromRGB(26, 30, 39),
+        accent = Color3.fromRGB(99, 102, 241),
         green = Color3.fromRGB(34, 197, 94),
         red = Color3.fromRGB(239, 68, 68),
-        text = Color3.fromRGB(226, 234, 248),
-        sub = Color3.fromRGB(138, 154, 186),
-        line = Color3.fromRGB(34, 54, 96),
+        text = Color3.fromRGB(236, 239, 244),
+        sub = Color3.fromRGB(146, 154, 170),
+        line = Color3.fromRGB(46, 52, 66),
     }
     local main = page
 
@@ -8191,6 +8192,7 @@ local function setTabVisual(m: any, active: boolean)
     m.tabBtn.BackgroundColor3 = active and C.card or C.side
     m.tabBar.Visible = active
     m.tabName.TextColor3 = active and C.text or C.sub
+    m.tabName.Font = active and Enum.Font.GothamBold or Enum.Font.GothamMedium
 end
 
 Hub.initQueue = {}
